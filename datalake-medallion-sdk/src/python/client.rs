@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use arrow::ffi_stream::ArrowArrayStreamReader;
+use arrow::ffi_stream::RecordBatchStreamReader;
 use arrow::pyarrow::FromPyArrow;
 use arrow::record_batch::RecordBatch;
 use chrono::Duration;
@@ -148,7 +148,7 @@ impl PyStreamReport {
 /// Where a stream's chunks come from.
 enum StreamInput {
     /// An Arrow C stream, read batch by batch without the GIL.
-    Arrow(ArrowArrayStreamReader),
+    Arrow(RecordBatchStreamReader),
     /// A Python iterator of chunks, each converted like an `ingest` batch.
     Iter(Py<PyAny>),
 }
@@ -568,7 +568,7 @@ impl PyBronzeIngestionClient {
             ..StreamOptions::default()
         };
         let input = if source.hasattr("__arrow_c_stream__")? {
-            StreamInput::Arrow(ArrowArrayStreamReader::from_pyarrow_bound(source)?)
+            StreamInput::Arrow(RecordBatchStreamReader::from_pyarrow_bound(source)?)
         } else {
             StreamInput::Iter(source.try_iter()?.into_any().unbind())
         };
@@ -713,7 +713,7 @@ fn to_source(py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<RecordSource>
         reason: format!("cannot read Arrow input: {e}"),
     };
     if batch.hasattr("__arrow_c_stream__")? {
-        let reader = ArrowArrayStreamReader::from_pyarrow_bound(batch)?;
+        let reader = RecordBatchStreamReader::from_pyarrow_bound(batch)?;
         let batches = reader
             .collect::<Result<Vec<RecordBatch>, _>>()
             .map_err(arrow_err)?;

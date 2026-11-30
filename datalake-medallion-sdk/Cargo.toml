@@ -41,8 +41,8 @@ bytes = "1"
 
 # Columnar data
 # `chrono-tz`: timestamps with named zones (pyarrow writes "UTC") print as text.
-arrow = { version = "60", features = ["json", "ffi", "chrono-tz"] }
-parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
+arrow = { version = "60.2", features = ["json", "ffi", "chrono-tz"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd", "lz4"] }
 
 # Compressed OTLP requests: gzip in pure Rust (miniz_oxide); zstd is the
 # library parquet already links.
@@ -92,7 +92,7 @@ python = ["dep:pyo3", "dep:pyo3-async-runtimes", "arrow/pyarrow"]
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3"
-arrow-csv = "60"
+arrow-csv = "60.2"
 proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
 
