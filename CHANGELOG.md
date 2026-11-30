@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
+Security and bug fixes on top of 0.4.0, without new API. This release includes everything in 0.4.1rc2 below, verified installed from the package index.
+
 ## [0.4.1rc2] - 2026-11-30
 
 Security and bug fixes, no new API: patched Arrow, Parquet and `url`; date-time filters that work on every engine, table format and time zone; `replace` with empty data that leaves the table readable by DuckDB; `default` accepted as a tenant id. Reads are as fast as in 0.4.0 (within ±7 % in an alternating benchmark), and Iceberg scan planning with Polars 2.1+ is about 20 % faster with `polars-iceberg`.
