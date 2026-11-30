@@ -777,13 +777,22 @@ class LakeWriter:
     ) -> WriteResult:
         """Replaces ``tenant``'s rows matching ``where`` with ``data`` in one
         commit (for example a day: ``where=[("day", "==", "2026-10-19")]``).
-        Without ``where`` all the tenant's rows are replaced."""
+        Without ``where`` all the tenant's rows are replaced. Empty ``data``
+        deletes the matching rows."""
         predicates = _predicates(where)
 
         def apply(
             t: Table, rows: pa.Table, props: dict[str, str], scope: BooleanExpression
         ) -> None:
-            t.overwrite(rows, overwrite_filter=scope, snapshot_properties=props)
+            if rows.num_rows:
+                t.overwrite(rows, overwrite_filter=scope, snapshot_properties=props)
+                return None
+            # PyIceberg's overwrite always commits an append, even of no files;
+            # when the delete removed every file, that snapshot has an empty
+            # manifest list, which DuckDB cannot read.
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "Delete operation did not match any records")
+                t.delete(delete_filter=scope, snapshot_properties=props)
             return None
 
         return self._write("replace", tenant, table, data, batch_id, apply, predicates)

@@ -39,6 +39,7 @@ Engines (choose with ``engine=``):
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import operator
@@ -172,7 +173,8 @@ class TableRef:
         metadata_location: str | None = None,
     ) -> TableRef:
         """Iceberg table; current metadata from the catalog, or the newest
-        ``metadata/*.metadata.json`` of its location."""
+        ``metadata/*.metadata.json`` of its location. Tables created outside
+        the SDK (Athena, DuckDB, Spark) are named by ``identifier``."""
         return TableRef(layer, name, "iceberg", identifier, location, metadata_location)
 
     @property
@@ -228,34 +230,57 @@ def _predicates(where: Iterable[Predicate]) -> list[Predicate]:
     return out
 
 
-def _temporal(value: Any, kind: str) -> Any:
-    """A filter value for a ``timestamp`` or ``date`` column.
+@dataclass(frozen=True, slots=True)
+class _Temporal:
+    """Type of a date or date-time column, as filter values must match it."""
+
+    kind: Literal["date", "timestamp"]
+    zone: str | None = None  # time zone of a timestamp column; None: no zone
+
+
+def _zone(name: str) -> dt.tzinfo:
+    import zoneinfo
+
+    if name.upper() in ("UTC", "Z", "ETC/UTC"):
+        return dt.UTC
+    try:
+        return zoneinfo.ZoneInfo(name)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        return dt.UTC  # same instant; the engine reports a mismatch, if any
+
+
+def _temporal(value: Any, column: _Temporal) -> Any:
+    """A filter value of the column's type.
 
     ISO text, dates and datetimes are accepted; values without a zone are UTC,
-    as every lake timestamp is. Lists (``in``) are converted item by item.
+    as every lake timestamp is. For a column without a zone the value becomes
+    a UTC wall time without zone; for a column with one, the same instant in
+    that zone (engines and PyIceberg refuse to compare across the two).
+    Lists (``in``) are converted item by item.
     """
-    import datetime as dt
-
     if isinstance(value, list):
-        return [_temporal(v, kind) for v in value]
+        return [_temporal(v, column) for v in value]
     if isinstance(value, str):
         try:
             value = dt.datetime.fromisoformat(value)
         except ValueError as e:
             raise ConfigurationError(f"{value!r} is not an ISO date or date-time") from e
-    if kind == "date":
+    if column.kind == "date":
         return value.date() if isinstance(value, dt.datetime) else value
     if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
         value = dt.datetime.combine(value, dt.time())
-    if isinstance(value, dt.datetime) and value.tzinfo is None:
+    if not isinstance(value, dt.datetime):
+        return value
+    if value.tzinfo is None:
         value = value.replace(tzinfo=dt.UTC)
-    return value
+    if column.zone is None:
+        return value.astimezone(dt.UTC).replace(tzinfo=None)
+    return value.astimezone(_zone(column.zone))
 
 
 def _maybe_temporal(where: list[Predicate]) -> bool:
     """Whether a filter value could need :func:`_temporal` (text or dates);
     other filters skip the schema lookup."""
-    import datetime as dt
 
     def temporal(v: Any) -> bool:
         return isinstance(v, str | dt.date)
@@ -546,12 +571,12 @@ class _PolarsEngine:
         if _maybe_temporal(where):
             import polars as pl
 
-            schema = base.collect_schema()
-            kinds = {
-                name: "timestamp" if isinstance(dtype, pl.Datetime) else "date"
-                for name, dtype in schema.items()
-                if isinstance(dtype, pl.Datetime) or dtype == pl.Date
-            }
+            kinds: dict[str, _Temporal] = {}
+            for name, dtype in base.collect_schema().items():
+                if isinstance(dtype, pl.Datetime):
+                    kinds[name] = _Temporal("timestamp", dtype.time_zone)
+                elif dtype == pl.Date:
+                    kinds[name] = _Temporal("date")
             where = [(c, op, _temporal(v, kinds[c]) if c in kinds else v) for c, op, v in where]
         for column, op, value in where:
             frame = frame.filter(self._expr(column, op, value))
@@ -603,6 +628,9 @@ class _DuckDbEngine:
         # Remote Parquet is I/O bound: more threads than cores keep more S3
         # requests in flight.
         settings.setdefault("threads", max(16, 4 * (os.cpu_count() or 1)))
+        # Lake timestamps are UTC: results and comparisons must not depend on
+        # the host's zone (DuckDB defaults to it).
+        settings.setdefault("TimeZone", "UTC")
         self._con = duckdb.connect(config=settings)
         self._con.execute("INSTALL httpfs; LOAD httpfs;")
         if "parquet_metadata_cache" not in settings:
@@ -707,13 +735,16 @@ class _DuckDbEngine:
 
         relation = self._relation(base)
         if _maybe_temporal(where):
-            kinds = {}
+            kinds: dict[str, _Temporal] = {}
             for name, dtype in zip(relation.columns, relation.types, strict=True):
                 text = str(dtype).upper()
-                if text.startswith("TIMESTAMP"):
-                    kinds[name] = "timestamp"
+                if text in ("TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"):
+                    # An instant: compared as such, whatever the session zone.
+                    kinds[name] = _Temporal("timestamp", "UTC")
+                elif text.startswith("TIMESTAMP"):  # TIMESTAMP, TIMESTAMP_S/_MS/_NS
+                    kinds[name] = _Temporal("timestamp")
                 elif text == "DATE":
-                    kinds[name] = "date"
+                    kinds[name] = _Temporal("date")
             where = [(c, op, _temporal(v, kinds[c]) if c in kinds else v) for c, op, v in where]
         for column, op, value in where:
             relation = relation.filter(self._expr(column, op, value))
@@ -826,6 +857,7 @@ class LakeReader:
         self._max_staleness = max_staleness
         self._catalog = catalog
         self._cache: dict[tuple[str, TableRef], _Entry] = {}
+        self._warned: set[tuple[str, TableRef]] = set()
         self._lock = threading.Lock()
 
     @property
@@ -850,8 +882,9 @@ class LakeReader:
         scan (partition and row-group pruning); ``tenant_id`` is bound by the
         reader and may not be filtered on. ``order_by`` takes column names or
         ``(column, "asc" | "desc")``, nulls last with every engine; with ``limit``
-        it gives keyset pages.
-        A table without objects yet reads as an empty table.
+        it gives keyset pages. Date-time filter values may be ISO text, dates
+        or datetimes; values without a zone are UTC.
+        A table the tenant has no data in yet reads as an empty table.
 
         Raises:
             TenantViolationError: unknown tenant, a ``tenant_id`` filter, or a
@@ -1007,8 +1040,16 @@ class LakeReader:
         return [meta] if meta is not None else list(entry.source.files)
 
     def refresh(self, tenant: TenantProfile | str | None = None) -> None:
-        """Forget cached listings and snapshots (of one tenant, or all)."""
-        tenant_id = None if tenant is None else self._profile(tenant).tenant_id
+        """Forget cached listings and snapshots (of one tenant, or all).
+
+        A tenant id is enough, with or without ``tenants=``; an id with
+        nothing cached is a no-op."""
+        if tenant is None or isinstance(tenant, str):
+            tenant_id = tenant
+        elif isinstance(tenant, TenantProfile):
+            tenant_id = tenant.tenant_id
+        else:
+            raise TypeError("tenant must be a TenantProfile or a tenant id")
         with self._lock:
             for key in [k for k in self._cache if tenant_id in (None, k[0])]:
                 del self._cache[key]
@@ -1087,12 +1128,41 @@ class LakeReader:
             loaded = self._catalog.load_table(table.identifier)
             metadata = loaded.metadata_location
         else:
-            metadata = self._current_metadata(table.location or self._prefix(profile, table))
+            location = table.location or self._prefix(profile, table)
+            metadata = self._current_metadata(location)
+            if metadata is None:
+                self._no_metadata(profile, table, location)
         if metadata is not None and self._objects is not None:
             cached = self._iceberg_cached(metadata, loaded, profile, table)
             if cached is not None:
                 return cached
         return _Source(metadata_location=metadata)
+
+    def _no_metadata(self, profile: TenantProfile, table: TableRef, location: str) -> None:
+        """An Iceberg location without ``metadata/*.metadata.json``.
+
+        An explicit ``location`` is wrong: it raises. The tenant's own location
+        reads as empty (the tenant has no such table yet), with one warning per
+        tenant and table: tables written outside the SDK live elsewhere and are
+        read by ``identifier``.
+        """
+        hint = (
+            "tables created outside the SDK (Athena, DuckDB, Spark) are read "
+            "with TableRef.iceberg(..., identifier=...) and the reader's catalog"
+        )
+        if table.location is not None:
+            raise ConfigurationError(f"no Iceberg table at {location}: no metadata found; {hint}")
+        key = (profile.tenant_id, table)
+        with self._lock:
+            if key in self._warned:
+                return
+            self._warned.add(key)
+        logger.warning(
+            "no Iceberg table for tenant %r at %s; reading it as empty (%s)",
+            profile.tenant_id,
+            location,
+            hint,
+        )
 
     def _iceberg_cached(
         self, metadata: str, loaded: Any, profile: TenantProfile, table: TableRef
