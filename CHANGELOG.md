@@ -13,8 +13,18 @@ All notable changes to this project are documented here. The format follows
 - The AWS SDK crates are updated and no longer bring the unmaintained `pin-utils` (RUSTSEC-2026-0441).
 - `chrono` and `chrono-tz` are reported as unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555) and have no patched release; Arrow requires both. They are accepted by advisory id in `deny.toml`, each with an owner, a tracking link and a review date at most 90 days ahead that CI enforces. Any other advisory, on these crates too, still fails the audit, and so does an exception that no longer matches the dependency graph.
 
+### Fixed
+
+- `LakeReader` date-time filters follow the column's type. A filter on a timestamp column without a zone failed with Polars (`Zone offset provided, but not expected` from PyIceberg on Iceberg tables, a schema error on Parquet), and so did a filter on a column in a zone other than UTC. With DuckDB in a process outside UTC, the same filter returned no rows instead of failing. Values without a zone are still taken as UTC.
+- `LakeWriter.replace` with empty data deletes the matching rows and commits nothing else. It used to commit an extra append without files as well; when the delete removed every file of the table, that snapshot had an empty manifest list, which DuckDB 2.0 cannot read (`Invalid Avro file block count or size`).
+- `LakeReader.refresh` takes a tenant id on a reader created without `tenants=`.
+- `default` is a valid tenant id. It was reserved, although lakes use it as a real tenant; it is only ever a value in paths and table names.
+- An Iceberg table read by `location=` without metadata raises `ConfigurationError` instead of returning no rows. A tenant's own Iceberg table that does not exist yet still reads as empty, now with one warning that names the location: tables written outside the SDK are read with `identifier=`.
+
 ### Changed
 
+- The DuckDB engine of `LakeReader` sets `TimeZone` to UTC unless `duckdb_config` gives one, so results do not depend on the host: `TIMESTAMP WITH TIME ZONE` columns come back as UTC, as with Polars.
+- The `[read]` extra installs `polars-iceberg`, which Polars 2.1 and later use to plan Iceberg scans natively instead of with PyIceberg (faster, and no `PerformanceWarning` on every read). Older Polars ignore it.
 - Rust: the Arrow stream reader of the Python bindings uses `RecordBatchStreamReader`, the name Arrow 60.1 gives to `ArrowArrayStreamReader`. Same type, no behavior change.
 
 ## [0.4.0] - 2026-10-30

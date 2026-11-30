@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import re
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -359,3 +361,172 @@ async def test_pages_sort_nulls_last_with_every_engine(
         assert page.column("attempts").to_pylist() == expected, direction
     tail = reader.read("acme-001", EVENTS, columns=["attempts"], order_by=["attempts"], limit=9)
     assert tail.column("attempts").to_pylist()[-3:] == [None, None, None]
+
+
+# Date-time filters: the literal follows the column's type (with or without a
+# zone), whatever the engine, the table format or the process time zone.
+T0 = dt.datetime(2026, 10, 27, 13, 19, 23)
+
+
+def _temporal_rows(tenant: str) -> Any:
+    times = [T0, T0 + dt.timedelta(days=40), T0 - dt.timedelta(days=40)]
+    return pa.table(
+        {
+            "tenant_id": pa.array([tenant] * 3),
+            "id": pa.array([1, 2, 3], pa.int64()),
+            "ts": pa.array(times, pa.timestamp("us")),
+            "tstz": pa.array(times, pa.timestamp("us", "UTC")),
+        }
+    )
+
+
+def _same_instants() -> list[Any]:
+    """T0 written every way a caller might: all the same instant (UTC)."""
+    plus_two = dt.timezone(dt.timedelta(hours=2))
+    return [
+        T0,
+        T0.replace(tzinfo=dt.UTC),
+        T0.replace(tzinfo=dt.UTC).astimezone(plus_two),
+        T0.isoformat(),
+        T0.isoformat() + "Z",
+        T0.replace(tzinfo=dt.UTC).astimezone(plus_two).isoformat(),
+    ]
+
+
+def _assert_filters_match(reader: LakeReader, ref: TableRef, columns: list[str]) -> None:
+    for column in columns:
+        for value in _same_instants():
+            for where in (
+                [(column, "==", value)],
+                [(column, ">=", value), (column, "<", "2026-10-28")],
+                [(column, "in", [value])],
+            ):
+                got = reader.read("acme-001", ref, columns=["id"], where=where)
+                assert got.column("id").to_pylist() == [1], (column, value, where)
+        by_day = reader.read(
+            "acme-001",
+            ref,
+            columns=["id"],
+            where=[(column, ">=", dt.date(2026, 10, 27)), (column, "<", dt.date(2026, 10, 28))],
+        )
+        assert by_day.column("id").to_pylist() == [1], (column, "date")
+
+
+def test_timestamp_filters_on_iceberg_with_and_without_zone(
+    make_reader: Callable[..., LakeReader], iceberg_catalog: Any, bucket: str
+) -> None:
+    from pyiceberg.transforms import MonthTransform
+
+    location = f"s3://{bucket}/shared/gold/events_tz"
+    table = iceberg_catalog.create_table(
+        "gold.events_tz", schema=_temporal_rows("x").schema, location=location
+    )
+    with table.update_spec() as spec:
+        spec.add_field("ts", MonthTransform(), "ts_month")
+    table.append(_temporal_rows("acme-001"))
+    table.append(_temporal_rows("tenant-a"))
+    ref = TableRef.iceberg("gold", "events_tz", location=location)
+    # A process outside UTC must not change which rows match (DuckDB used to
+    # compare a TIMESTAMP column in the session time zone and return none).
+    reader = make_reader(duckdb_config={"TimeZone": "America/New_York"})
+    _assert_filters_match(reader, ref, ["ts", "tstz"])
+    assert make_reader().read("acme-001", ref).schema.field("tstz").type.tz == "UTC"
+
+
+def test_timestamp_filters_on_parquet_with_any_zone(
+    make_reader: Callable[..., LakeReader], tenants: TenantRegistry
+) -> None:
+    import pyarrow.compute as pc
+    import pyarrow.fs as pafs
+    import pyarrow.parquet as pq
+
+    rows = _temporal_rows("acme-001")
+    madrid = pc.cast(rows.column("tstz"), pa.timestamp("ns", "Europe/Madrid"))
+    rows = rows.append_column("ts_madrid", madrid)
+    prefix = tenants.get("acme-001").table_uri("gold", "events_tz")
+    assert prefix is not None
+    reader = make_reader()
+    pq.write_table(
+        rows,
+        prefix.removeprefix("s3://").rstrip("/") + "/part-0.parquet",
+        filesystem=reader._s3.filesystem(),
+    )
+    assert isinstance(reader._s3.filesystem(), pafs.S3FileSystem)
+    _assert_filters_match(
+        reader, TableRef.parquet("gold", "events_tz"), ["ts", "tstz", "ts_madrid"]
+    )
+
+
+def test_missing_iceberg_metadata_is_never_silent(
+    make_reader: Callable[..., LakeReader], bucket: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    reader = make_reader(max_staleness=0)
+    elsewhere = TableRef.iceberg("gold", "athena_table", location=f"s3://{bucket}/athena/t")
+    with pytest.raises(ConfigurationError, match="identifier="):
+        reader.read("acme-001", elsewhere)
+
+    # A tenant without its own table yet reads as empty, with one warning.
+    own = TableRef.iceberg("gold", "not_written_yet")
+    with caplog.at_level("WARNING", logger="datalake_medallion_sdk.reader"):
+        assert reader.read("acme-001", own).num_rows == 0
+        assert reader.read("acme-001", own).num_rows == 0
+        assert reader.read("acme-001", TableRef.parquet("gold", "not_written_yet")).num_rows == 0
+    warnings = [r for r in caplog.records if "identifier=" in r.getMessage()]
+    assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+
+
+def test_refresh_takes_a_tenant_id_without_a_registry(
+    make_reader: Callable[..., LakeReader], tenants: TenantRegistry
+) -> None:
+    reader = make_reader(tenants=None, max_staleness=600)
+    profile = tenants.get("acme-001")
+    assert reader.read(profile, EVENTS).num_rows == 0
+    reader.refresh("acme-001")
+    reader.refresh("never-seen")
+    assert not any(key[0] == "acme-001" for key in reader._cache)
+    with pytest.raises(TypeError):
+        reader.refresh(42)  # type: ignore[arg-type]
+
+
+async def test_default_is_a_valid_tenant(
+    make_client: MakeClient, make_reader: Callable[..., LakeReader], bucket: str
+) -> None:
+    registry = TenantRegistry([TenantProfile.for_bucket("default", bucket)])
+    await ingest(make_client(tenants=registry), "default", 3)
+    rows = make_reader(tenants=registry).read("default", EVENTS)
+    assert set(rows.column("tenant_id").to_pylist()) == {"default"}
+    assert rows.num_rows == 3
+
+
+def test_iceberg_scans_are_planned_by_the_polars_plugin(
+    s3_endpoint: str, iceberg_catalog: Any, bucket: str
+) -> None:
+    """With the [read] extra on Polars 2.1+, no fallback to PyIceberg planning."""
+    import importlib.metadata
+    import warnings
+
+    import polars as pl
+    import polars._plr as plr
+
+    requires = importlib.metadata.requires("datalake-medallion-sdk") or []
+    in_read = re.compile(r"extra\s*==\s*['\"]read['\"]")
+    assert any(r.startswith("polars-iceberg") and in_read.search(r) for r in requires)
+    if not hasattr(plr, "_iceberg_plugin_scan"):
+        pytest.skip(f"polars {pl.__version__} has no Iceberg planning plugin")
+    location = f"s3://{bucket}/shared/gold/planned"
+    table = iceberg_catalog.create_table(
+        "gold.planned", schema=_temporal_rows("x").schema, location=location
+    )
+    table.append(_temporal_rows("acme-001"))
+    reader = LakeReader(
+        aws_region="us-east-1",
+        aws_endpoint_url=s3_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    profile = TenantProfile.for_bucket("acme-001", bucket)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pl.exceptions.PerformanceWarning)
+        got = reader.read(profile, TableRef.iceberg("gold", "planned", location=location))
+    assert got.num_rows == 3
+    reader.close()

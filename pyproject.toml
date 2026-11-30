@@ -38,6 +38,8 @@ polars = ["polars>=1.0"]
 read = [
     "pyarrow>=14",
     "polars>=1.20",
+    # Native Iceberg scan planning, used by Polars 2.1+ (older Polars ignore it).
+    "polars-iceberg>=0.1.1,<1",
     "pyiceberg[pyiceberg-core]>=0.9",
     "tzdata>=2025.1; sys_platform == 'win32'",
 ]
@@ -66,6 +68,7 @@ dev = [
     "ruff>=0.7",
     "pyarrow>=14",
     "polars>=1.20",
+    "polars-iceberg>=0.1.1,<1",
     "pyiceberg[pyiceberg-core,sql-sqlite]>=0.9",
     "duckdb>=1.2",
     "moto[server]>=5.0",

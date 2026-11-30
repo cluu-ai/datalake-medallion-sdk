@@ -11,9 +11,12 @@ use std::str::FromStr;
 const MIN_LEN: usize = 3;
 const MAX_LEN: usize = 63;
 
+// `default` is not reserved: it is a real tenant in existing lakes, and it is
+// only ever a value (`tenant_id=default`, `<table>__default`), never a database
+// or catalog namespace.
 const RESERVED_WORDS: &[&str] = &[
-    "admin", "root", "system", "public", "test", "default", "global", "internal", "shared",
-    "common", "master", "primary", "replica",
+    "admin", "root", "system", "public", "test", "global", "internal", "shared", "common",
+    "master", "primary", "replica",
 ];
 
 /// Validated tenant identifier.
@@ -194,6 +197,11 @@ mod tests {
         assert!(TenantId::new("admin").is_err());
         assert!(TenantId::new("test").is_err());
         assert!(TenantId::new("admin-corp").is_ok());
+    }
+
+    #[test]
+    fn accepts_default_tenant() {
+        assert_eq!(TenantId::new("default").unwrap().as_str(), "default");
     }
 
     #[test]

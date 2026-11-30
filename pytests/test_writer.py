@@ -438,3 +438,55 @@ def test_add_columns(writer: LakeWriter, reader: LakeReader) -> None:
     assert t.column("score").to_pylist() == [None, 0.5]
     with pytest.raises(ConfigurationError, match="another type"):
         writer.add_columns("acme-001", SHARED, pa.schema([("score", pa.string())]))
+
+
+def test_replace_with_no_rows_only_deletes(
+    writer: LakeWriter, reader: LakeReader, catalog: Any, s3_endpoint: str, tenants: TenantRegistry
+) -> None:
+    """Emptying a scope commits a delete, never an append without files (an
+    empty manifest list, which DuckDB 2.0 cannot read)."""
+    empty = SCHEMA.empty_table()
+    writer.create_table("acme-001", OWN, SCHEMA)
+    writer.append("acme-001", OWN, rows(range(3), "a"))
+    writer.append("acme-001", OWN, rows([10], "b", day="2026-10-20"))
+
+    partial = writer.replace(
+        "acme-001", OWN, empty, where=[("day", "==", "2026-10-19")], batch_id="R-1"
+    )
+    assert (partial.rows_inserted, partial.rows_deleted) == (0, 3)
+    assert values(reader, "acme-001", OWN) == {10: "b"}
+    again = writer.replace(
+        "acme-001", OWN, empty, where=[("day", "==", "2026-10-19")], batch_id="R-1"
+    )
+    assert again.skipped and again.snapshot_id == partial.snapshot_id
+
+    everything = writer.replace("acme-001", OWN, empty)
+    assert everything.rows_deleted == 1
+    table = catalog.load_table(writer.identifier("acme-001", OWN))
+    current = table.current_snapshot()
+    assert current is not None and current.summary is not None
+    assert current.summary.operation.value == "delete"
+    assert all(s.manifest_list and s.manifests(table.io) for s in table.snapshots())
+
+    nothing = writer.replace("acme-001", OWN, empty)
+    assert nothing.snapshot_id == everything.snapshot_id and nothing.rows_deleted == 0
+
+    duckdb_reader = LakeReader(
+        tenants,
+        engine="duckdb",
+        aws_region="us-east-1",
+        aws_endpoint_url=s3_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    assert duckdb_reader.read("acme-001", OWN).num_rows == 0
+    duckdb_reader.close()
+
+
+def test_replace_with_no_rows_keeps_other_tenants(writer: LakeWriter, reader: LakeReader) -> None:
+    writer.append("acme-001", SHARED, rows(range(3), "a"))
+    writer.append("tenant-b", SHARED, rows(range(2), "b"))
+    result = writer.replace("acme-001", SHARED, SCHEMA.empty_table())
+    assert result.rows_deleted == 3
+    assert values(reader, "acme-001") == {}
+    assert values(reader, "tenant-b") == {0: "b", 1: "b"}

@@ -21,7 +21,7 @@ checks = TableRef.iceberg("gold", "compliance_checks", identifier="gold.complian
 ```
 
 - `cache_mb` keeps the data files of the current snapshot in memory, only the tenant's partition of a shared table. Data files are never rewritten in place, so a warm request reads nothing from S3 and a new commit fetches only its new files. Size it for the hot tables of the tenants a process serves.
-- `max_staleness` bounds how old a snapshot may be before the reader checks the catalog again. `reader.refresh(tenant)` makes a commit visible at once.
+- `max_staleness` bounds how old a snapshot may be before the reader checks the catalog again. `reader.refresh(tenant)` makes a commit visible at once; a tenant id is enough.
 - The tenant filter is applied by the reader on every query; callers cannot remove it.
 
 Measured: p50 6.3 ms, p95 36 ms, against 208 / 555 ms for DuckDB attached to the catalog with table metadata cached, and 823 ms without any cache.
