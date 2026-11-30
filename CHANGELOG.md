@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Arrow and Parquet 60.2 (the minimum this crate now accepts): RUSTSEC-2026-0442, an out-of-bounds read through run-end encoded arrays that passed validation, which matters here because Arrow input arrives from Python through the C Data Interface, and RUSTSEC-2026-0595, Bloom filters written in plaintext with Parquet modular encryption (not used by this SDK).
+- `url` 2.5.9 (RUSTSEC-2026-0592, a stack overflow in `Url::origin()`), reached through the AWS SDK, and `rustix` 1.1.6 (RUSTSEC-2026-0486), used by the tests only.
+- The AWS SDK crates are updated and no longer bring the unmaintained `pin-utils` (RUSTSEC-2026-0441).
+- `chrono` and `chrono-tz` are reported as unmaintained (RUSTSEC-2026-0543, RUSTSEC-2026-0555) and have no patched release; Arrow requires both. They are accepted by advisory id in `deny.toml`, each with an owner, a tracking link and a review date at most 90 days ahead that CI enforces. Any other advisory, on these crates too, still fails the audit, and so does an exception that no longer matches the dependency graph.
+
+### Changed
+
+- Rust: the Arrow stream reader of the Python bindings uses `RecordBatchStreamReader`, the name Arrow 60.1 gives to `ArrowArrayStreamReader`. Same type, no behavior change.
+
 ## [0.4.0] - 2026-10-30
 
 OpenTelemetry logs in either OTLP encoding: OTLP/protobuf, what exporters and the Collector write by default, is read as well as OTLP/JSON, optionally gzip or zstd compressed, with the same rows and two to three times faster. On AWS Lambda a batch of 1 M log records is written in 1.43 s as protobuf and 1.86 s as JSON (2.19 s in 0.3.0). This release includes everything in 0.4.0rc1 below.
