@@ -104,9 +104,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Exceptions in deny.toml stay exact (by advisory id) and time-boxed.
+      - run: python3 scripts/check_advisory_exceptions.py
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
           command: check
+          # An exception that no longer matches the dependency graph fails.
+          command-arguments: -D advisory-not-detected
 
   gitleaks:
     name: Secret scanning (gitleaks, full history)

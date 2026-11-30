@@ -1,5 +1,10 @@
 # cargo-deny configuration. Run: cargo deny check
-# Every advisory ignore must name the transitive path, an owner and a review date.
+# Advisory exceptions are accepted risks, never a way to silence a class of findings:
+#   - one entry per exact advisory id (never by crate), so any new advisory still fails;
+#   - the reason names the dependency path and carries `owner:`, `review-by:` (at most
+#     90 days ahead) and `tracking:`; scripts/check_advisory_exceptions.py enforces it;
+#   - CI runs `cargo deny check -D advisory-not-detected`, so an exception that no
+#     longer matches the dependency graph fails and has to be removed.
 
 [graph]
 all-features = true
@@ -7,7 +12,14 @@ all-features = true
 [advisories]
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "deny"
-ignore = []
+ignore = [
+    # No patched release exists: chrono is a mandatory dependency of arrow-array,
+    # arrow-cast, arrow-json and parquet, and of this crate's own time handling.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no patched release; required by arrow 60 and parquet 60; owner: maintainers; review-by: 2027-02-15; tracking: https://github.com/apache/arrow-rs/issues/9183" },
+    # Pulled by the `chrono-tz` feature of arrow, which named time zones ("UTC",
+    # "Europe/Madrid") in Arrow input from pyarrow and Polars depend on.
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained and has no patched release; required by arrow-array for named time zones; owner: maintainers; review-by: 2027-02-15; tracking: https://github.com/apache/arrow-rs/issues/9183" },
+]
 
 [licenses]
 confidence-threshold = 0.93

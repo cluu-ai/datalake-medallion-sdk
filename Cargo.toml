@@ -9,7 +9,6 @@ rust-version = "1.94.1"
 authors = ["Igor Ramirez Almanza"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/cluu-ai/datalake-medallion-sdk"
-homepage = "https://github.com/cluu-ai/datalake-medallion-sdk"
 documentation = "https://docs.rs/datalake-medallion-sdk"
 keywords = ["datalake", "medallion", "lakehouse", "parquet", "data-contracts"]
 categories = ["database", "encoding", "api-bindings"]

@@ -39,7 +39,8 @@ bench:
     cargo bench -- --noplot
 
 deny:
-    cargo deny check
+    python scripts/check_advisory_exceptions.py
+    cargo deny check -D advisory-not-detected
 
 secrets:
     gitleaks git . --config .gitleaks.toml --log-opts="--all" --redact
