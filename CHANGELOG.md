@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1rc1] - 2026-11-30
+
+Security and bug fixes, no new API: patched Arrow, Parquet and `url`; date-time filters that work on every engine, table format and time zone; `replace` with empty data that leaves the table readable by DuckDB; `default` accepted as a tenant id. Reads are as fast as in 0.4.0 (within ±7 % in an alternating benchmark), and Iceberg scan planning with Polars 2.1+ is about 20 % faster with `polars-iceberg`.
+
 ### Security
 
 - Arrow and Parquet 60.2 (the minimum this crate now accepts): RUSTSEC-2026-0442, an out-of-bounds read through run-end encoded arrays that passed validation, which matters here because Arrow input arrives from Python through the C Data Interface, and RUSTSEC-2026-0595, Bloom filters written in plaintext with Parquet modular encryption (not used by this SDK).
