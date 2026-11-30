@@ -73,6 +73,7 @@ pub use error::DatalakeError;
 /// Native module `datalake_medallion_sdk._core`.
 #[cfg(feature = "python")]
 #[pymodule]
-fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_core")]
+fn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     python::register(m)
 }
