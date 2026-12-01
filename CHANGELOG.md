@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.5.0rc1] - 2026-12-01
+## [0.5.0rc2] - 2026-12-01
 
 OpenTelemetry traces: spans are flattened, checked and written per tenant like logs, from the same sources, and structured logs from CloudWatch keep their tenant and trace context. Logs are as fast as in 0.4.1.
 

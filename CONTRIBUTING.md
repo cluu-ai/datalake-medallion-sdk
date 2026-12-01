@@ -57,6 +57,8 @@ Changes are judged against these goals; a change that trades one away needs a st
 
 ## Release gates
 
+Pre-release tags (`vX.Y.ZrcN`) build and smoke-test Linux and Windows wheels only, because hosted macOS runners can be unavailable for hours; final tags build and test every platform, macOS included.
+
 Each release (and each pull request that touches the paths involved) must show:
 
 1. **Every declared option works in the shipped artifact.** Settings a contract or call can choose (codecs, types, modes) come from one list in the code, and tests run through that list in Rust *and* against the built wheel in Python. Cargo features that back an option are listed in `Cargo.toml`, not left to defaults.
