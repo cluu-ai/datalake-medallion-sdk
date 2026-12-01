@@ -12,6 +12,11 @@ all-features = true
 [advisories]
 db-urls = ["https://github.com/RustSec/advisory-db"]
 yanked = "deny"
+# Report advisories of every crate in the graph, not only workspace members:
+# cargo-deny 0.22 changed the default to "workspace", which would stop
+# reporting transitive crates (chrono-tz through arrow-array) unnoticed.
+unmaintained = "all"
+unsound = "all"
 ignore = [
     # No patched release exists: chrono is a mandatory dependency of arrow-array,
     # arrow-cast, arrow-json and parquet, and of this crate's own time handling.
