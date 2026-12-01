@@ -17,6 +17,7 @@ fmt:
 check:
     cargo fmt --all -- --check
     cargo clippy --all-targets --all-features -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
     ruff format --check python pytests
     ruff check python pytests
     mypy

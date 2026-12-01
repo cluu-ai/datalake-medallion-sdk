@@ -88,7 +88,7 @@ impl FileSystemSchemaProvider {
     /// Creates a new provider scanning from `root_dir`.
     ///
     /// The directory does not need to exist yet; it is validated in
-    /// [`provide_schemas`].
+    /// [`provide_schemas`](SchemaProvider::provide_schemas).
     #[must_use]
     pub fn new(root_dir: impl Into<PathBuf>) -> Self {
         Self {
