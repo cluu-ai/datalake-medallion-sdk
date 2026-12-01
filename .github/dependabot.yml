@@ -28,15 +28,15 @@ updates:
         patterns: ["*"]
     # requirements/ci.txt is compiled by uv from pyproject.toml. Dependabot edits
     # its pins one by one and does not see the limits other packages set, so these
-    # release lines can never install. Each entry covers one release line only: a
-    # later one is proposed again.
+    # versions can never install. Remove an entry once the package that sets the
+    # limit allows them, then regenerate ci.txt with the command in its header.
     ignore:
       # sympy 1.14 requires mpmath<1.4.
       - dependency-name: mpmath
-        versions: ["1.4.x"]
+        versions: [">= 1.4.0"]
       # botocore requires python-dateutil<3.
       - dependency-name: python-dateutil
-        versions: ["3.x"]
+        versions: [">= 3.0.0"]
 
   - package-ecosystem: github-actions
     directory: /
