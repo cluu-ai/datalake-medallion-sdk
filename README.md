@@ -11,7 +11,7 @@
 
 - **The whole lake, one SDK.** Bronze ingestion, Silver and Gold writes, incremental Bronze-to-Silver jobs, table maintenance and tenant-scoped reads.
 - **Micro-tenant by design.** Create a client once and use it for every tenant: each call names its tenant, and the tenant's profile decides where data is written to or read from (its own buckets or prefixes). Nothing is global.
-- **Any input.** Arrow tables and streams, pyarrow datasets, Polars and DuckDB results, dicts, JSON, CSV, JSON Lines and Parquet files, OpenTelemetry logs.
+- **Any input.** Arrow tables and streams, pyarrow datasets, Polars and DuckDB results, dicts, JSON, CSV, JSON Lines and Parquet files, OpenTelemetry logs and traces.
 - **Contract first.** Every record is validated against a JSON Schema contract before anything is written; invalid records go to quarantine with the reason, never to the lake.
 - **Privacy, off by default.** Fields marked as PII are stored as received unless the tenant's profile protects them (hash, HMAC, AES-256-GCM with per-tenant KMS data keys, or your own scheme).
 - **Open table formats.** Hive-partitioned Parquet in Bronze, Iceberg (or Parquet) in Silver and Gold, readable by any engine.
@@ -135,6 +135,7 @@ The rest of this page covers each piece in depth.
 | An Arrow stream: pyarrow dataset, DuckDB result, Polars, Kafka batches… | `client.ingest_stream(reader)` | 0.7–0.8 M records/s with bounded memory |
 | A DataFrame already in memory | `client.ingest(df)` | 0.5 M records/s (one object) |
 | Application logs in OTLP (protobuf or JSON), from an API, a queue batch or S3 | `client.ingest_otel_logs(body)` / `ingest_otel_log_batch(bodies)` | 1 M records (396 MiB) in **2.5 s**, one object per tenant |
+| Traces (spans) in OTLP, from the same sources | `client.ingest_otel_spans(body)` / `ingest_otel_span_batch(bodies)` | 200 k spans in **0.21 s** (protobuf) or 0.30 s (JSON) without the network² |
 | Cleaned or aggregated data for Silver and Gold | `LakeWriter.append / upsert / replace` | 3.16 M rows appended in **8.1 s**; 29 k-row upsert in **2.5 s** |
 | Small files and old snapshots to clean up | `LakeMaintenance` on a schedule | 210 small files compacted into 7 in 67 s |
 | Repeated per-tenant reads: APIs, dashboards | `LakeReader(cache_mb=1024)` (Polars) | **6–67 ms** per query (Gold and Bronze, 2–3 M rows) |
@@ -142,6 +143,7 @@ The rest of this page covers each piece in depth.
 | Encrypted PII to read back | `PiiDecryptor.decrypt_column(...)` | 3.1 M values in **1.1 s** |
 
 ¹ AWS Lambda with 10 GB / 6 vCPU, reading from and writing to S3 in the same region. Methodology, local numbers and every configuration are in [docs/performance.md](docs/performance.md).
+² Local, into a store that discards the bytes; traces take the same path as logs, which are measured on AWS above.
 
 Rules of thumb:
 - **Columnar input** (Parquet, Arrow) is 3–6x faster than JSON or dicts.
@@ -193,7 +195,7 @@ The client holds contracts and a connection, never a destination. Each `ingest` 
 - the order of the `tenant_id`/`data_type` partitions;
 - the PII protection scheme, if any.
 
-Profiles are validated when built: bucket names follow the AWS rules, prefixes are safe key segments, and two layers may not share or nest a location. Every key still carries a `tenant_id=` partition, even in a tenant's own bucket.
+Profiles are validated when built: bucket names follow the AWS rules, prefixes are safe key segments, and two layers may not share or nest a location. Every key still carries a `tenant_id=` partition, even in a tenant's own bucket. `validate_tenant_id(tenant_id)` applies the same tenant id rules on their own (it returns the id or raises `TenantViolationError`), for example before routing data by a tenant field.
 
 ```python
 import os
@@ -304,9 +306,9 @@ From Rust:
 - Use `BronzePipeline::ingest_stream(tenant, contract, hook, chunks, StreamOptions::default())` with any iterator of `RecordSource` chunks: `Arrow`, `JsonLines`, `ArrowText` for CSV read as text, `Json` or `Values`.
 - Or open a `BronzeStream` and `push` chunks yourself.
 
-## Application logs (OpenTelemetry)
+## Application logs and traces (OpenTelemetry)
 
-Applications that emit logs with [OpenTelemetry](https://opentelemetry.io/) can send them to the lake as OTLP, in either encoding: protobuf (what OTLP exporters and the Collector's S3 exporter write by default) or JSON, optionally gzip or zstd compressed. The SDK flattens each request into one row per log record, with the columns of the [OpenTelemetry Logs Data Model](https://opentelemetry.io/docs/specs/otel/logs/data-model/), groups the records by tenant and writes each tenant once. Both encodings give the same rows. Decoding, validation and encoding run in Rust, without the GIL and without pyarrow.
+Applications that emit logs or traces with [OpenTelemetry](https://opentelemetry.io/) can send them to the lake as OTLP, in either encoding: protobuf (what OTLP exporters and the Collector's S3 exporter write by default) or JSON, optionally gzip or zstd compressed. The SDK flattens each request into one row per log record (with the columns of the [OpenTelemetry Logs Data Model](https://opentelemetry.io/docs/specs/otel/logs/data-model/)) or per span (see **Traces** below), groups the rows by tenant and writes each tenant once. Both encodings give the same rows. Decoding, validation and encoding run in Rust, without the GIL and without pyarrow.
 
 ```python
 from datalake_medallion_sdk import BronzeIngestionClient, ContractRegistry, TenantRegistry
@@ -341,9 +343,36 @@ for tenant_id, report in reports.items():
 
 It uses zstd (logs are text-heavy) and ingest-day partitions. Change the defaults with `logs_contract(datatype=, schema_version=, compression=, partition_by_event_time=)`; turn event-day partitions on only for high daily volumes per tenant (see [Data contracts](#data-contracts)). Values that protobuf cannot tell apart from "unset" are null in both encodings: a zero time, severity number or flags, and an empty severity text, event name or scope.
 
+**Traces.** Spans take the same path, with `spans_contract()` (contract key `otel/spans/1.0.0`) and `ingest_otel_spans` / `ingest_otel_span_batch`, which accept the same arguments as their logs counterparts:
+
+```python
+from datalake_medallion_sdk.otel import logs_contract, spans_contract
+
+client = BronzeIngestionClient(
+    ContractRegistry.from_schemas([logs_contract(), spans_contract()]), tenants=tenants
+)
+# A serialized ExportTraceServiceRequest (or OTLP/JSON), optionally compressed.
+reports = await client.ingest_otel_spans(body, contract="otel/spans/1.0.0", default_tenant="shared")
+```
+
+| Column | Type | From the OTLP span |
+|---|---|---|
+| `start_time`, `end_time` | `timestamp(µs, UTC)`; `start_time` required | `startTimeUnixNano`, `endTimeUnixNano` |
+| `duration_ms` | float64 | end minus start, exact to the nanosecond; null without an end or when it is before the start |
+| `trace_id`, `span_id`, `parent_span_id` | hex text | empty or all-zero ids are null (a root span has no parent) |
+| `trace_state`, `flags`, `name` | text, int64, text | |
+| `kind` | text | `INTERNAL`, `SERVER`, `CLIENT`, `PRODUCER` or `CONSUMER`; null when unspecified |
+| `status_code`, `status_message` | text | `OK` or `ERROR`; null when unset |
+| `service_name`, `scope_name`, `scope_version` | text | as for logs |
+| `attributes`, `resource_attributes` | JSON text | span and resource attributes, plus `otel.dropped_attributes_count`, `otel.dropped_events_count` and `otel.dropped_links_count` when the sender dropped some |
+| `events` | JSON text | `[{"time", "name", "attributes"}]` |
+| `links` | JSON text | `[{"trace_id", "span_id", "trace_state", "flags", "attributes"}]` |
+
+The tenant is the resource attribute `tenant.id` or, when the resource has none, the span's own attribute of that name: a multi-tenant API sets it per request, since its resource is the process. Span events and links never decide the tenant. `partition_by_event_time=True` partitions by the day of `start_time`. Span attributes can carry personal data (URLs with query strings, database statements): redact them before export, for example with the Collector's `transform` processor; the SDK stores attributes as received.
+
 **Encodings and compression.** `encoding="auto"` (the default) reads JSON when a request starts with `{` and protobuf otherwise; `compression="auto"` recognizes gzip and zstd by their magic bytes, so one batch may mix them. Pass `encoding="json"` / `"protobuf"` or `compression="none"` / `"gzip"` / `"zstd"` to accept only one kind. A compressed request may expand to `max_decompressed_mb=64` at most; beyond it the request fails with `PayloadTooLargeError` (a `MalformedPayloadError`). Values nested deeper than 24 levels are rejected too. Protobuf is the cheaper encoding to read: fewer bytes, no text escaping and binary ids (see **Performance** below).
 
-**Queues and streams.** A consumer of Kinesis, SQS, Kafka or Pub/Sub ingests a whole batch of messages with one call, with one write per tenant instead of one object per message:
+**Queues and streams.** A consumer of Kinesis, SQS, Kafka or Pub/Sub ingests a whole batch of messages with one call (`ingest_otel_log_batch`, or `ingest_otel_span_batch` for traces), with one write per tenant instead of one object per message:
 
 ```python
 from datalake_medallion_sdk import batch_id_for
@@ -364,7 +393,9 @@ failed = {messages[i].id for o in outcomes if o.error for i in o.requests}
 - Kinesis records as written (raw protobuf, JSON or compressed);
 - SQS messages: JSON text, or protobuf in base64 (a `content-type` message attribute says which; without it, a body that does not start with `{` is decoded from base64);
 - S3 objects announced through SQS (`ObjectCreated` notifications): for example a landing bucket where the Collector's `awss3exporter` writes one request per object (`marshaler: otlp_proto`, optional `compression: gzip` or `zstd`). Each object is a batch of its own, named by its key and ETag, so a notification delivered twice rewrites the same Bronze objects however SQS groups it (an object uploaded again is a new event and is ingested again);
-- CloudWatch Logs subscriptions, mapped to the same OpenTelemetry columns, so every log ends up in one table.
+- CloudWatch Logs subscriptions, mapped to the same OpenTelemetry columns, so every log ends up in one table. A line that is a JSON object (structured logging) becomes a full record: its `timestamp`, `level`, `message`, `logger`, `service.name`, `trace_id` and `span_id` fill those columns, its `tenant.id` decides the tenant of that line (ahead of the log group's), and every other field becomes an attribute. A line with an invalid tenant id goes to the default tenant with the attribute `tenant.rejected`, never to another tenant. Other lines keep the whole line as the body.
+
+Logs and traces are told apart by configuration, never guessed from the bytes: `LambdaIngestor(signal=...)` sets the default (logs), `routes={"otel/traces/": "traces"}` routes S3 keys by prefix (the longest match wins), an SQS message may carry an `otlp.signal` attribute, and `contracts={"traces": "otel/spans/1.0.0"}` gives each signal its contract.
 
 **Reading logs back.** Filter the typed `timestamp` with text, dates or datetimes; values without a zone are UTC:
 
@@ -380,9 +411,17 @@ errors = reader.read(
     order_by=[("timestamp", "desc")],
     limit=100,
 )
+# Spans of one trace, in order (Bronze table "spans").
+spans = reader.read(
+    "acme-001",
+    TableRef.bronze("spans"),
+    columns=["start_time", "duration_ms", "service_name", "name", "kind", "status_code"],
+    where=[("trace_id", "==", "5b8efff798038103d269b633813fc60c")],
+    order_by=["start_time"],
+)
 ```
 
-**Performance.** On AWS Lambda (10 GB / 6 vCPU), a batch of 500 requests with 1 M log records for 8 tenants is written to S3 in **1.43 s** as OTLP/protobuf (161 MiB) and 1.86 s as OTLP/JSON (421 MiB), one object per tenant; the Lambda recipe handles a Kinesis batch of 100 requests in 0.27 s (protobuf) or 0.37 s (JSON). Without the network (`examples/otel_throughput.rs`), 200 k records in 100 requests take 0.27 s as OTLP/JSON and 0.18 s as OTLP/protobuf; decoding alone is 2 to 2.8 times faster in protobuf, with 2.6 times fewer bytes. Details in [docs/performance.md](docs/performance.md).
+**Performance.** On AWS Lambda (10 GB / 6 vCPU), a batch of 500 requests with 1 M log records for 8 tenants is written to S3 in **1.43 s** as OTLP/protobuf (161 MiB) and 1.86 s as OTLP/JSON (421 MiB), one object per tenant; the Lambda recipe handles a Kinesis batch of 100 requests in 0.27 s (protobuf) or 0.37 s (JSON). Without the network (`examples/otel_throughput.rs`), 200 k records in 100 requests take 0.27 s as OTLP/JSON and 0.18 s as OTLP/protobuf; decoding alone is 2 to 2.8 times faster in protobuf, with 2.6 times fewer bytes. Traces take the same path: 200 k spans (one in ten with events and a link) in 100 requests take 0.21 s as OTLP/protobuf and 0.30 s as OTLP/JSON. A structured CloudWatch line costs the recipe about 48 µs of Python against 5 µs for a text line: fine for the logs of batch jobs, while high volumes are better exported as OTLP. Details in [docs/performance.md](docs/performance.md).
 
 ## PII protection
 
@@ -624,7 +663,7 @@ client = BronzeIngestionClient(contracts, tenants=tenants, hooks=hooks.as_mappin
 - **Client options**: `max_record_bytes` (default 10 MiB), `max_future_skew_seconds` (default 3600, `None` disables), `on_invalid` (`"quarantine"` or `"raise"`), `envelope_prefix` (default `"_dl_"`), `manifests` (default off, see [Incremental reads](#incremental-reads-changes-since-a-watermark)).
 - **Retries and idempotency**: uploads are retried inside the call (4 attempts, exponential backoff with jitter) over the same object keys, so a transient S3 error never duplicates rows. To retry a whole call, for example after a crash, pass the earlier `batch_id=` (or `stream_id=` for streams): the same keys are rewritten instead of adding rows. `@datalake_retry()` retries `StorageError` only.
 - **Metrics**: `@emit_metrics(sink)` records duration, failures and record counts to logging, CloudWatch Embedded Metric Format or any `MetricsSink`.
-- **OpenTelemetry** (optional, `pip install "datalake-medallion-sdk[otel]"`): ingests and reads become spans (`datalake.ingest`, `datalake.ingest_stream`, `datalake.read`, …) with `tenant.id`, `datalake.contract`, `datalake.data_type`, record counts and, for OTLP logs, `datalake.otlp.encoding`, and the metrics `datalake.records` (by outcome), `datalake.bytes` and `datalake.operation.duration`. The SDK uses the OpenTelemetry API only and ships no exporter: configure the OpenTelemetry SDK and exporter in your application. Without the package nothing is wrapped; installed but not configured, a call costs about 2 µs.
+- **OpenTelemetry** (optional, `pip install "datalake-medallion-sdk[otel]"`): ingests and reads become spans (`datalake.ingest`, `datalake.ingest_stream`, `datalake.read`, …) with `tenant.id`, `datalake.contract`, `datalake.data_type`, record counts and, for OTLP ingestion, `datalake.otlp.encoding` and `datalake.otlp.signal` (`logs` or `traces`), and the metrics `datalake.records` (by outcome), `datalake.bytes` and `datalake.operation.duration`. The SDK uses the OpenTelemetry API only and ships no exporter: configure the OpenTelemetry SDK and exporter in your application. Without the package nothing is wrapped; installed but not configured, a call costs about 2 µs.
 - **Concurrency**: one client and one reader per process serve every tenant and bucket; connections are created once and reused. Buckets must be reachable in the client's region.
 
 ## Errors
@@ -683,7 +722,7 @@ Minimum supported Rust version: 1.94.1. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Scope
 
-The SDK covers the data plane of a medallion lake on S3 and S3-compatible stores: contract-checked ingestion into Bronze (single calls, streams and files of any size, OpenTelemetry logs), Silver and Gold writes to Iceberg through any PyIceberg catalog, their maintenance, and tenant-scoped reads of Parquet and Iceberg tables. Provisioning (buckets, catalogs, IAM, KMS keys) and orchestration (schedulers, queues) stay in your infrastructure; [`examples/`](examples) shows common setups.
+The SDK covers the data plane of a medallion lake on S3 and S3-compatible stores: contract-checked ingestion into Bronze (single calls, streams and files of any size, OpenTelemetry logs and traces), Silver and Gold writes to Iceberg through any PyIceberg catalog, their maintenance, and tenant-scoped reads of Parquet and Iceberg tables. Provisioning (buckets, catalogs, IAM, KMS keys) and orchestration (schedulers, queues) stay in your infrastructure; [`examples/`](examples) shows common setups.
 
 ## License
 

@@ -1,7 +1,7 @@
 """Build and serve multi-tenant medallion data lakes on S3.
 
 * ``BronzeIngestionClient``: contract-checked ingestion into Bronze (dicts,
-  JSON, Arrow, Polars, DuckDB, files, streams, OpenTelemetry logs).
+  JSON, Arrow, Polars, DuckDB, files, streams, OpenTelemetry logs and traces).
 * ``LakeWriter`` / ``LakeMaintenance`` (extra ``[write]``): Silver and Gold
   Iceberg tables, written per tenant, and their scheduled maintenance.
 * ``LakeReader`` (extra ``[read]``): tenant-scoped reads of Parquet and

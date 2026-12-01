@@ -1,11 +1,13 @@
-"""OpenTelemetry logs in Bronze.
+"""OpenTelemetry logs and traces in Bronze.
 
-Applications that already emit logs with OpenTelemetry send them to the lake
-as OTLP. :func:`logs_contract` is the contract of the flattened records (one
-row per log record, the columns of the OpenTelemetry Logs Data Model), and
-:meth:`BronzeIngestionClient.ingest_otel_logs` ingests an OTLP request for
-every tenant it contains. :func:`flatten_logs` returns the same rows as
-pyarrow batches, for inspection or custom pipelines.
+Applications that already emit logs or traces with OpenTelemetry send them to
+the lake as OTLP. :func:`logs_contract` is the contract of flattened log
+records (one row per record, the columns of the OpenTelemetry Logs Data
+Model) and :func:`spans_contract` that of flattened spans (one row per
+span); :meth:`BronzeIngestionClient.ingest_otel_logs` and
+:meth:`BronzeIngestionClient.ingest_otel_spans` ingest an OTLP request for
+every tenant it contains. :func:`flatten_logs` and :func:`flatten_spans`
+return the same rows as pyarrow batches, for inspection or custom pipelines.
 
 Both OTLP encodings are read and give the same rows: protobuf (OTLP/HTTP
 ``application/x-protobuf``, the Collector's ``awss3exporter`` with

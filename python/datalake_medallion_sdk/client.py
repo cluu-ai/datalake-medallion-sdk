@@ -47,7 +47,7 @@ _MIB = 1024 * 1024
 __all__ = ["BronzeIngestionClient", "ClientOptions", "TenantOutcome", "batch_id_for"]
 
 OtlpPayload = bytes | bytearray | memoryview | str | Mapping[str, Any]
-"""One OTLP logs request: encoded bytes (protobuf or JSON, optionally
+"""One OTLP request (logs or traces): encoded bytes (protobuf or JSON, optionally
 compressed), or OTLP/JSON as text or as the decoded mapping."""
 OtlpEncoding = Literal["auto", "json", "protobuf"]
 """Encoding of OTLP requests; ``"auto"`` detects it per request."""
