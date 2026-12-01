@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- JSON Schema validation uses `jsonschema` 0.63. Contract checks run at the same speed (within ±8 % in an alternating benchmark), and the update fixes regular expressions that gave up being counted as non-matches and stack overflows on `$ref` cycles. `date-time`, `date` and `time` values now follow RFC 3339 strictly: a value with a sign, comma or slash where a digit belongs, accepted before, is quarantined.
+
 ## [0.4.1] - 2026-11-30
 
 Security and bug fixes on top of 0.4.0, without new API. This release includes everything in 0.4.1rc2 below, verified installed from the package index.
