@@ -44,6 +44,7 @@ from ._core import (
     TenantRegistry,
     TenantViolationError,
     TypeCoercionError,
+    validate_tenant_id,
 )
 from .client import BronzeIngestionClient, ClientOptions, TenantOutcome, batch_id_for
 from .decorators import datalake_retry, emit_metrics
@@ -120,4 +121,5 @@ __all__ = [
     "datalake_retry",
     "default_hooks",
     "emit_metrics",
+    "validate_tenant_id",
 ]

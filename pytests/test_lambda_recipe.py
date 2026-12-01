@@ -292,3 +292,153 @@ async def test_s3_objects_through_sqs(make_client: MakeClient, s3: Any, store: B
     second = await ingest.ingest(again)
     assert ok_by_tenant(second) == {"acme-001": 1} and second.failed == []
     assert store.keys() == written
+
+
+SPANS = "otel/spans/1.0.0"
+
+
+def traces_client(make_client: MakeClient) -> BronzeIngestionClient:
+    from datalake_medallion_sdk.otel import spans_contract
+
+    return make_client(
+        registry=ContractRegistry.from_schemas([logs_contract(), spans_contract(), SCHEMA])
+    )
+
+
+def spans_json(tenant: str, n: int) -> bytes:
+    spans = [
+        {
+            "traceId": "5b8efff798038103d269b633813fc60c",
+            "spanId": f"{i + 1:016x}",
+            "name": f"step {i}",
+            "startTimeUnixNano": str(1_772_359_200_000_000_000 + i),
+        }
+        for i in range(n)
+    ]
+    attrs = [{"key": "tenant.id", "value": {"stringValue": tenant}}]
+    body = {
+        "resourceSpans": [{"resource": {"attributes": attrs}, "scopeSpans": [{"spans": spans}]}]
+    }
+    return json.dumps(body).encode()
+
+
+def cloudwatch_lines(group: str, messages: list[str]) -> bytes:
+    events = [
+        {"id": str(i), "timestamp": NOW_MS - 1000 + i, "message": m} for i, m in enumerate(messages)
+    ]
+    data = {
+        "messageType": "DATA_MESSAGE",
+        "logGroup": group,
+        "logStream": "stream-1",
+        "logEvents": events,
+    }
+    return gzip.compress(json.dumps(data).encode())
+
+
+async def test_cloudwatch_json_lines_carry_their_tenant_and_trace(
+    make_client: MakeClient, store: Bucket
+) -> None:
+    deep: Any = "leaf"
+    for _ in range(30):
+        deep = {"d": deep}
+    lines = [
+        json.dumps(
+            {
+                "timestamp": "2026-10-30T22:03:15.123Z",
+                "level": "info",
+                "logger": "datalake.prowler",
+                "message": "run_etl finished",
+                "tenant.id": "acme-001",
+                "trace_id": "5B8EFFF798038103D269B633813FC60C",
+                "span_id": "eee19b7ec3c1b174",
+                "scan.id": "s-1",
+                "rows_written": 12345,
+                "duration_ms": 81234.5,
+                "ok": True,
+                "deep": deep,
+            }
+        ),
+        json.dumps({"level": "WARNING", "message": "no tenant here", "trace_id": "not-hex"}),
+        json.dumps({"level": "error", "message": "bad tenant", "tenant.id": "Not A Tenant!"}),
+        "plain text line",
+        "[1, 2, 3]",
+    ]
+    ingest = recipe.LambdaIngestor(
+        client(make_client),
+        contract=LOGS,
+        tenant="tenant-b",
+        cloudwatch_tenant=lambda group: "tenant-a",
+    )
+    result = await ingest.ingest(kinesis(cloudwatch_lines("/aws/lambda/prowler-etl", lines)))
+    assert result.failed == []
+    assert ok_by_tenant(result) == {"acme-001": 1, "tenant-a": 3, "tenant-b": 1}
+
+    acme = store.parquet(report_of(result, "acme-001").data_uri).to_pylist()[0]
+    assert acme["timestamp"].isoformat() == "2026-10-30T22:03:15.123000+00:00"
+    assert (acme["severity_text"], acme["severity_number"]) == ("INFO", 9)
+    assert acme["body"] == "run_etl finished" and acme["scope_name"] == "datalake.prowler"
+    assert acme["trace_id"] == "5b8efff798038103d269b633813fc60c"
+    assert acme["span_id"] == "eee19b7ec3c1b174"
+    attributes = json.loads(acme["attributes"])
+    assert attributes["scan.id"] == "s-1" and attributes["rows_written"] == 12345
+    assert attributes["duration_ms"] == 81234.5 and attributes["ok"] is True
+    assert "tenant.id" not in attributes and "trace_id" not in attributes
+    assert isinstance(json.dumps(attributes["deep"]), str), "deep values stay readable"
+
+    group_rows = store.parquet(report_of(result, "tenant-a").data_uri).to_pylist()
+    by_body = {r["body"]: r for r in group_rows}
+    assert json.loads(by_body["no tenant here"]["attributes"])["trace_id"] == "not-hex"
+    assert by_body["no tenant here"]["severity_number"] == 13
+    assert by_body["plain text line"]["severity_text"] is None
+    assert "[1, 2, 3]" in by_body, "a JSON line that is not an object stays text"
+
+    rejected = store.parquet(report_of(result, "tenant-b").data_uri).to_pylist()[0]
+    assert json.loads(rejected["attributes"])["tenant.rejected"] == "Not A Tenant!"
+    assert rejected["severity_number"] == 17
+
+
+async def test_s3_routes_traces_by_prefix(make_client: MakeClient, s3: Any, store: Bucket) -> None:
+    landing = f"landing-{store.name}"
+    s3.create_bucket(Bucket=landing)
+    objects = {
+        "otel/logs/a.json": otlp("acme-001", 2),
+        "otel/traces/b.json": spans_json("acme-001", 3),
+    }
+    etags = {
+        k: s3.put_object(Bucket=landing, Key=k, Body=b)["ETag"].strip('"')
+        for k, b in objects.items()
+    }
+    ingest = recipe.LambdaIngestor(
+        traces_client(make_client),
+        contract=LOGS,
+        contracts={"traces": SPANS},
+        routes={"otel/traces/": "traces"},
+        s3=s3,
+    )
+    event = sqs(*(s3_notification(landing, k, etags[k], len(b)) for k, b in objects.items()))
+    result = await ingest.ingest(event)
+    assert result.failed == []
+    uris = {r.data_uri.split("/data_type=")[1].split("/")[0]: r.records_ok for r in result.reports}
+    assert uris == {"logs": 2, "spans": 3}
+
+
+async def test_sqs_signal_attribute(make_client: MakeClient) -> None:
+    ingest = recipe.LambdaIngestor(
+        traces_client(make_client), contract=LOGS, contracts={"traces": SPANS}
+    )
+    traces = {"otlp.signal": {"stringValue": "traces", "dataType": "String"}}
+    event = sqs_messages(
+        (spans_json("acme-001", 2).decode(), traces),
+        (otlp("acme-001", 1).decode(), None),
+        (spans_json("acme-001", 1).decode(), {"otlp.signal": {"stringValue": "metrics"}}),
+    )
+    result = await ingest.ingest(event)
+    assert sorted(r.records_ok for r in result.reports) == [1, 2]
+    assert result.failed == ["msg-2"], "an unknown signal is reported, never guessed"
+
+
+def test_every_signal_needs_a_contract(make_client: MakeClient) -> None:
+    with pytest.raises(Exception, match="no contract for the 'traces' signal"):
+        recipe.LambdaIngestor(client(make_client), contract=LOGS, routes={"otel/traces/": "traces"})
+    with pytest.raises(Exception, match="unknown OTLP signal"):
+        recipe.LambdaIngestor(client(make_client), contract=LOGS, signal="metrics")  # type: ignore[arg-type]

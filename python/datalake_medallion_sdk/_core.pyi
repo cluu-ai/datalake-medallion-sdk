@@ -34,6 +34,7 @@ __all__ = [
     "flatten_otlp_spans",
     "otel_logs_contract",
     "otel_spans_contract",
+    "validate_tenant_id",
 ]
 __version__: str
 
@@ -471,3 +472,6 @@ def flatten_otlp_spans(
     max_decompressed_bytes: int = 67108864,
 ) -> list[tuple[str | None, Any]]:
     """Flatten an OTLP traces request into ``(tenant, pyarrow.RecordBatch)`` pairs."""
+
+def validate_tenant_id(tenant_id: str) -> str:
+    """The tenant id if it is valid; ``TenantViolationError`` naming the rule otherwise."""
