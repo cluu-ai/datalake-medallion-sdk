@@ -25,3 +25,9 @@ name = "otlp_logs"
 path = "fuzz_targets/otlp_logs.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "otlp_spans"
+path = "fuzz_targets/otlp_spans.rs"
+test = false
+doc = false
