@@ -1,26 +1,25 @@
-//! OTLP/protobuf logs requests, read straight from the wire format.
+//! The OTLP/protobuf wire format, read without generated code: fields,
+//! `AnyValue`/`KeyValue` as JSON text, resources and instrumentation scopes.
 //!
 //! Strings and bytes are borrowed from the request and written into the
-//! same row builders as the JSON path: no message structs, no copies, no
-//! generated code. Field numbers follow `opentelemetry-proto` v1.11.1
-//! (`opentelemetry/proto/{collector/logs,logs,common,resource}/v1/*.proto`).
-//! Other fields, including those added in later versions and the
-//! `*_strindex` fields that only the profiles signal uses, are skipped by
-//! their wire type; the deprecated group wire types are rejected.
+//! same row builders as the JSON path: no message structs, no copies. Field
+//! numbers follow `opentelemetry-proto` v1.11.1
+//! (`opentelemetry/proto/{common,resource}/v1/*.proto`); each signal reads
+//! its own messages with these helpers. Other fields, including those added
+//! in later versions and the `*_strindex` fields that only the profiles
+//! signal uses, are skipped by their wire type; the deprecated group wire
+//! types are rejected.
 
 use std::io::Write as _;
 
 use base64::Engine as _;
 
-use super::{
-    as_text, hex_byte_id, malformed, non_empty, push_double, push_json_str, too_deep, Groups,
-    Origin, Record, MAX_VALUE_DEPTH,
-};
+use super::common::{malformed, push_double, push_json_str, too_deep, MAX_VALUE_DEPTH, REQUEST};
 use crate::error::DatalakeError;
 
 /// A field value by wire type.
 #[derive(Clone, Copy)]
-enum Wire<'a> {
+pub(super) enum Wire<'a> {
     Varint(u64),
     I64(u64),
     Len(&'a [u8]),
@@ -28,19 +27,17 @@ enum Wire<'a> {
 }
 
 /// The fields of one message, in wire order.
-struct Fields<'a> {
+pub(super) struct Fields<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 fn error(reason: impl std::fmt::Display) -> DatalakeError {
-    malformed(format!(
-        "OTLP logs request is not valid OTLP/protobuf: {reason}"
-    ))
+    malformed(format!("{REQUEST} is not valid OTLP/protobuf: {reason}"))
 }
 
 impl<'a> Fields<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
@@ -74,7 +71,7 @@ impl<'a> Fields<'a> {
     }
 
     /// The next field number and value, or `None` at the end.
-    fn next(&mut self) -> Result<Option<(u64, Wire<'a>)>, DatalakeError> {
+    pub(super) fn next(&mut self) -> Result<Option<(u64, Wire<'a>)>, DatalakeError> {
         if self.pos >= self.buf.len() {
             return Ok(None);
         }
@@ -102,33 +99,33 @@ fn wrong_type(field: &str) -> DatalakeError {
     error(format_args!("{field} has the wrong wire type"))
 }
 
-fn bytes<'a>(value: Wire<'a>, field: &str) -> Result<&'a [u8], DatalakeError> {
+pub(super) fn bytes<'a>(value: Wire<'a>, field: &str) -> Result<&'a [u8], DatalakeError> {
     match value {
         Wire::Len(b) => Ok(b),
         _ => Err(wrong_type(field)),
     }
 }
 
-fn string<'a>(value: Wire<'a>, field: &str) -> Result<&'a str, DatalakeError> {
+pub(super) fn string<'a>(value: Wire<'a>, field: &str) -> Result<&'a str, DatalakeError> {
     std::str::from_utf8(bytes(value, field)?)
         .map_err(|_| error(format_args!("{field} is not UTF-8")))
 }
 
-fn varint(value: Wire<'_>, field: &str) -> Result<u64, DatalakeError> {
+pub(super) fn varint(value: Wire<'_>, field: &str) -> Result<u64, DatalakeError> {
     match value {
         Wire::Varint(v) => Ok(v),
         _ => Err(wrong_type(field)),
     }
 }
 
-fn fixed64(value: Wire<'_>, field: &str) -> Result<u64, DatalakeError> {
+pub(super) fn fixed64(value: Wire<'_>, field: &str) -> Result<u64, DatalakeError> {
     match value {
         Wire::I64(v) => Ok(v),
         _ => Err(wrong_type(field)),
     }
 }
 
-fn fixed32(value: Wire<'_>, field: &str) -> Result<u32, DatalakeError> {
+pub(super) fn fixed32(value: Wire<'_>, field: &str) -> Result<u32, DatalakeError> {
     match value {
         Wire::I32(v) => Ok(v),
         _ => Err(wrong_type(field)),
@@ -137,7 +134,7 @@ fn fixed32(value: Wire<'_>, field: &str) -> Result<u32, DatalakeError> {
 
 /// The value of an `AnyValue` (the last member of its `oneof` wins).
 #[derive(Clone, Copy)]
-enum Any<'a> {
+pub(super) enum Any<'a> {
     Null,
     Str(&'a str),
     Bool(bool),
@@ -148,7 +145,7 @@ enum Any<'a> {
     Bytes(&'a [u8]),
 }
 
-fn any(data: &[u8]) -> Result<Any<'_>, DatalakeError> {
+pub(super) fn any(data: &[u8]) -> Result<Any<'_>, DatalakeError> {
     let mut out = Any::Null;
     let mut fields = Fields::new(data);
     while let Some((number, value)) = fields.next()? {
@@ -167,7 +164,7 @@ fn any(data: &[u8]) -> Result<Any<'_>, DatalakeError> {
 }
 
 /// `KeyValue`: the key and the encoded `AnyValue`, if any.
-fn key_value(data: &[u8]) -> Result<(&str, Option<&[u8]>), DatalakeError> {
+pub(super) fn key_value(data: &[u8]) -> Result<(&str, Option<&[u8]>), DatalakeError> {
     let (mut key, mut value) = ("", None);
     let mut fields = Fields::new(data);
     while let Some((number, v)) = fields.next()? {
@@ -181,7 +178,7 @@ fn key_value(data: &[u8]) -> Result<(&str, Option<&[u8]>), DatalakeError> {
 }
 
 /// The string of an encoded `AnyValue`, if it holds one.
-fn string_value(value: Option<&[u8]>) -> Result<Option<&str>, DatalakeError> {
+pub(super) fn string_value(value: Option<&[u8]>) -> Result<Option<&str>, DatalakeError> {
     if let Some(Any::Str(s)) = value.map(any).transpose()? {
         Ok(Some(s))
     } else {
@@ -190,7 +187,11 @@ fn string_value(value: Option<&[u8]>) -> Result<Option<&str>, DatalakeError> {
 }
 
 /// An encoded `AnyValue` (or its absence) at nesting `depth` as plain JSON.
-fn push_value(out: &mut Vec<u8>, value: Option<&[u8]>, depth: usize) -> Result<(), DatalakeError> {
+pub(super) fn push_value(
+    out: &mut Vec<u8>,
+    value: Option<&[u8]>,
+    depth: usize,
+) -> Result<(), DatalakeError> {
     if let Some(data) = value {
         push_any(out, any(data)?, depth)
     } else {
@@ -200,7 +201,11 @@ fn push_value(out: &mut Vec<u8>, value: Option<&[u8]>, depth: usize) -> Result<(
 }
 
 /// As the JSON path writes it: bytes as base64 text, as OTLP/JSON carries them.
-fn push_any(out: &mut Vec<u8>, value: Any<'_>, depth: usize) -> Result<(), DatalakeError> {
+pub(super) fn push_any(
+    out: &mut Vec<u8>,
+    value: Any<'_>,
+    depth: usize,
+) -> Result<(), DatalakeError> {
     if depth > MAX_VALUE_DEPTH {
         return Err(too_deep());
     }
@@ -258,7 +263,7 @@ fn push_any(out: &mut Vec<u8>, value: Any<'_>, depth: usize) -> Result<(), Datal
 }
 
 /// One `"key":value` member from an encoded `KeyValue`; returns its key and value.
-fn push_entry<'a>(
+pub(super) fn push_entry<'a>(
     out: &mut Vec<u8>,
     data: &'a [u8],
     depth: usize,
@@ -270,62 +275,22 @@ fn push_entry<'a>(
     Ok((key, value))
 }
 
-/// Buffers reused across records.
-#[derive(Default)]
-struct Scratch {
-    resource: Vec<u8>,
-    attributes: Vec<u8>,
-    body: Vec<u8>,
-    trace: String,
-    span: String,
-}
-
-/// Reads an `ExportLogsServiceRequest` into `groups`.
-pub(super) fn read(
-    data: &[u8],
+/// A `Resource`: its attributes as JSON text in `json` (cleared first; empty
+/// when it has none) and the string values of `tenant_attribute` and
+/// `service.name`. The first attribute with each key decides, as in the
+/// JSON path.
+pub(super) fn read_resource<'a>(
+    resource: &'a [u8],
     tenant_attribute: &str,
-    groups: &mut Groups,
-) -> Result<(), DatalakeError> {
-    let mut scratch = Scratch::default();
-    let mut fields = Fields::new(data);
-    while let Some((number, value)) = fields.next()? {
-        if number == 1 {
-            let resource_logs = bytes(value, "ExportLogsServiceRequest.resource_logs")?;
-            read_resource_logs(resource_logs, tenant_attribute, groups, &mut scratch)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_resource_logs(
-    data: &[u8],
-    tenant_attribute: &str,
-    groups: &mut Groups,
-    scratch: &mut Scratch,
-) -> Result<(), DatalakeError> {
-    // Encoders write the resource first, but fields may come in any order.
-    let mut resource: &[u8] = &[];
-    let mut fields = Fields::new(data);
-    while let Some((number, value)) = fields.next()? {
-        if number == 1 {
-            resource = bytes(value, "ResourceLogs.resource")?;
-        }
-    }
-    let Scratch {
-        resource: resource_json,
-        attributes,
-        body,
-        trace,
-        span,
-    } = scratch;
-    // The first attribute with each key decides, as in the JSON path.
+    json: &mut Vec<u8>,
+) -> Result<(Option<&'a str>, Option<&'a str>), DatalakeError> {
     let (mut tenant, mut service) = (None, None);
-    resource_json.clear();
+    json.clear();
     let mut fields = Fields::new(resource);
     while let Some((number, value)) = fields.next()? {
         if number == 1 {
-            resource_json.push(if resource_json.is_empty() { b'{' } else { b',' });
-            let (key, value) = push_entry(resource_json, bytes(value, "Resource.attributes")?, 1)?;
+            json.push(if json.is_empty() { b'{' } else { b',' });
+            let (key, value) = push_entry(json, bytes(value, "Resource.attributes")?, 1)?;
             if tenant.is_none() && key == tenant_attribute {
                 tenant = Some(string_value(value)?);
             }
@@ -334,125 +299,22 @@ fn read_resource_logs(
             }
         }
     }
-    if !resource_json.is_empty() {
-        resource_json.push(b'}');
+    if !json.is_empty() {
+        json.push(b'}');
     }
-    let resource_tenant = tenant.flatten();
-    let mut scope_logs = Fields::new(data);
-    while let Some((number, value)) = scope_logs.next()? {
-        if number != 2 {
-            continue;
-        }
-        let data = bytes(value, "ResourceLogs.scope_logs")?;
-        let mut scope: &[u8] = &[];
-        let mut fields = Fields::new(data);
-        while let Some((number, value)) = fields.next()? {
-            if number == 1 {
-                scope = bytes(value, "ScopeLogs.scope")?;
-            }
-        }
-        let (mut name, mut version) = ("", "");
-        let mut fields = Fields::new(scope);
-        while let Some((number, value)) = fields.next()? {
-            match number {
-                1 => name = string(value, "InstrumentationScope.name")?,
-                2 => version = string(value, "InstrumentationScope.version")?,
-                _ => {}
-            }
-        }
-        let origin = Origin {
-            service: service.flatten(),
-            resource: non_empty(as_text(resource_json)),
-            scope_name: non_empty(name),
-            scope_version: non_empty(version),
-        };
-        let mut records = Fields::new(data);
-        while let Some((number, value)) = records.next()? {
-            if number != 2 {
-                continue;
-            }
-            let record = bytes(value, "ScopeLogs.log_records")?;
-            let mut buffers = RecordBuffers {
-                attributes: &mut *attributes,
-                body: &mut *body,
-                trace: &mut *trace,
-                span: &mut *span,
-            };
-            read_record(
-                record,
-                tenant_attribute,
-                resource_tenant,
-                &origin,
-                groups,
-                &mut buffers,
-            )?;
-        }
-    }
-    Ok(())
+    Ok((tenant.flatten(), service.flatten()))
 }
 
-struct RecordBuffers<'s> {
-    attributes: &'s mut Vec<u8>,
-    body: &'s mut Vec<u8>,
-    trace: &'s mut String,
-    span: &'s mut String,
-}
-
-fn read_record(
-    data: &[u8],
-    tenant_attribute: &str,
-    resource_tenant: Option<&str>,
-    origin: &Origin<'_>,
-    groups: &mut Groups,
-    buffers: &mut RecordBuffers<'_>,
-) -> Result<(), DatalakeError> {
-    let mut record = Record::default();
-    let (mut body, mut trace, mut span): (Option<&[u8]>, &[u8], &[u8]) = (None, &[], &[]);
-    let mut record_tenant = None;
-    let attributes = &mut *buffers.attributes;
-    attributes.clear();
-    let mut fields = Fields::new(data);
+/// An `InstrumentationScope`: its name and version (empty when unset).
+pub(super) fn read_scope(scope: &[u8]) -> Result<(&str, &str), DatalakeError> {
+    let (mut name, mut version) = ("", "");
+    let mut fields = Fields::new(scope);
     while let Some((number, value)) = fields.next()? {
         match number {
-            1 => record.time = fixed64(value, "LogRecord.time_unix_nano")?,
-            2 => {
-                record.severity_number = varint(value, "LogRecord.severity_number")?.cast_signed();
-            }
-            3 => record.severity_text = string(value, "LogRecord.severity_text")?,
-            5 => body = Some(bytes(value, "LogRecord.body")?),
-            6 => {
-                attributes.push(if attributes.is_empty() { b'{' } else { b',' });
-                let (key, value) =
-                    push_entry(attributes, bytes(value, "LogRecord.attributes")?, 1)?;
-                if record_tenant.is_none() && key == tenant_attribute {
-                    record_tenant = Some(string_value(value)?);
-                }
-            }
-            8 => record.flags = i64::from(fixed32(value, "LogRecord.flags")?),
-            9 => trace = bytes(value, "LogRecord.trace_id")?,
-            10 => span = bytes(value, "LogRecord.span_id")?,
-            11 => record.observed = fixed64(value, "LogRecord.observed_time_unix_nano")?,
-            12 => record.event_name = string(value, "LogRecord.event_name")?,
+            1 => name = string(value, "InstrumentationScope.name")?,
+            2 => version = string(value, "InstrumentationScope.version")?,
             _ => {}
         }
     }
-    if !attributes.is_empty() {
-        attributes.push(b'}');
-    }
-    record.body = match body.map(any).transpose()? {
-        None | Some(Any::Null) => None,
-        Some(Any::Str(s)) => Some(s),
-        Some(value) => {
-            buffers.body.clear();
-            push_any(buffers.body, value, 1)?;
-            let text = as_text(buffers.body);
-            (text != "null").then_some(text)
-        }
-    };
-    record.attributes = non_empty(as_text(attributes));
-    record.trace_id = hex_byte_id(trace, buffers.trace);
-    record.span_id = hex_byte_id(span, buffers.span);
-    let tenant = resource_tenant.or(record_tenant.flatten());
-    groups.push(tenant, origin, &record);
-    Ok(())
+    Ok((name, version))
 }
