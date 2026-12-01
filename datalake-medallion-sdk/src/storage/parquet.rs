@@ -50,7 +50,7 @@ impl ParquetEncoder {
         }
     }
 
-    /// Encoder for a contract's [`BronzeCompression`].
+    /// Encoder for a contract's [`BronzeCompression`](crate::contracts::BronzeCompression).
     #[must_use]
     pub fn for_contract(compression: crate::contracts::BronzeCompression) -> Self {
         Self::with_compression(compression.parquet())
