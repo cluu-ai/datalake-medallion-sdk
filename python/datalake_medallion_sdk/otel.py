@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from .client import OtlpCompression, OtlpEncoding, OtlpPayload
 
-__all__ = ["flatten_logs", "logs_contract", "otlp_bytes"]
+__all__ = ["flatten_logs", "flatten_spans", "logs_contract", "otlp_bytes", "spans_contract"]
 
 TENANT_ATTRIBUTE = "tenant.id"
 """Resource attribute that names the tenant by default."""
@@ -58,6 +58,41 @@ def logs_contract(
     return dict(
         json.loads(
             _core.otel_logs_contract(
+                domain=domain,
+                datatype=datatype,
+                schema_version=schema_version,
+                compression=compression,
+                partition_by_event_time=partition_by_event_time,
+            )
+        )
+    )
+
+
+def spans_contract(
+    *,
+    domain: str = "otel",
+    datatype: str = "spans",
+    schema_version: str = "1.0.0",
+    compression: str = "zstd",
+    partition_by_event_time: bool = False,
+) -> dict[str, Any]:
+    """Contract (JSON Schema) for flattened OTel spans.
+
+    Columns: ``start_time`` and ``end_time`` (stored as ``timestamp(us,
+    UTC)``), ``duration_ms`` (float, exact to the nanosecond; null when the
+    span has no end or ends before it starts), ``trace_id``, ``span_id``,
+    ``parent_span_id`` (hex), ``trace_state``, ``flags``, ``name``, ``kind``
+    (``INTERNAL``, ``SERVER``, ``CLIENT``, ``PRODUCER``, ``CONSUMER``),
+    ``status_code`` (``OK``, ``ERROR``), ``status_message``,
+    ``service_name``, ``scope_name``, ``scope_version``, ``attributes`` and
+    ``resource_attributes`` (JSON text), ``events`` and ``links`` (JSON
+    arrays). Unspecified kinds and unset status codes are null. Only
+    ``start_time`` is required; with ``partition_by_event_time`` objects
+    are partitioned by its day.
+    """
+    return dict(
+        json.loads(
+            _core.otel_spans_contract(
                 domain=domain,
                 datatype=datatype,
                 schema_version=schema_version,
@@ -108,6 +143,33 @@ def flatten_logs(
     records without it are under ``None``. Needs pyarrow.
     """
     pairs = _core.flatten_otlp_logs(
+        otlp_bytes(payload, encoding=encoding),
+        tenant_attribute=tenant_attribute,
+        encoding=encoding,
+        compression=compression,
+        max_decompressed_bytes=max_decompressed_mb * 1024 * 1024,
+    )
+    return dict(pairs)
+
+
+def flatten_spans(
+    payload: OtlpPayload,
+    *,
+    tenant_attribute: str = TENANT_ATTRIBUTE,
+    encoding: OtlpEncoding = "auto",
+    compression: OtlpCompression = "auto",
+    max_decompressed_mb: int = 64,
+) -> dict[str | None, pa.RecordBatch]:
+    """Flatten an OTLP traces request into one pyarrow batch per tenant.
+
+    The request is read as in
+    :meth:`BronzeIngestionClient.ingest_otel_spans` (protobuf or JSON,
+    optionally compressed). The tenant is the string value of the resource
+    attribute ``tenant_attribute`` (or of a span attribute with that name;
+    events and links never decide it); spans without it are under ``None``.
+    Needs pyarrow.
+    """
+    pairs = _core.flatten_otlp_spans(
         otlp_bytes(payload, encoding=encoding),
         tenant_attribute=tenant_attribute,
         encoding=encoding,

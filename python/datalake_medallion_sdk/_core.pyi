@@ -31,7 +31,9 @@ __all__ = [
     "__version__",
     "batch_id_for",
     "flatten_otlp_logs",
+    "flatten_otlp_spans",
     "otel_logs_contract",
+    "otel_spans_contract",
 ]
 __version__: str
 
@@ -346,6 +348,25 @@ class BronzeIngestionClient:
         per unreadable request; and the encoding read (``"json"``,
         ``"protobuf"``, ``"mixed"`` or ``None``).
         """
+    async def ingest_otel_spans(
+        self,
+        bodies: list[bytes],
+        *,
+        contract: str,
+        tenant_attribute: str,
+        resolve: Callable[[str | None], TenantProfile | str],
+        batch_id: str | None = None,
+        encoding: str = "auto",
+        compression: str = "auto",
+        max_decompressed_bytes: int = 67108864,
+    ) -> tuple[
+        list[tuple[str | None, list[int], IngestReport | None, DatalakeError | None]],
+        str | None,
+    ]:
+        """Flatten OTLP traces requests and ingest each tenant's spans.
+
+        The result is as in :meth:`ingest_otel_logs`.
+        """
     async def ingest_stream(
         self,
         source: Any,
@@ -418,6 +439,16 @@ def otel_logs_contract(
 ) -> str:
     """JSON text of the contract for flattened OpenTelemetry logs."""
 
+def otel_spans_contract(
+    *,
+    domain: str,
+    datatype: str,
+    schema_version: str,
+    compression: str,
+    partition_by_event_time: bool,
+) -> str:
+    """JSON text of the contract for flattened OpenTelemetry spans."""
+
 def batch_id_for(message_ids: list[str], *, time_ms: int) -> str:
     """Deterministic batch id (a ULID) for a set of source message ids."""
 
@@ -430,3 +461,13 @@ def flatten_otlp_logs(
     max_decompressed_bytes: int = 67108864,
 ) -> list[tuple[str | None, Any]]:
     """Flatten an OTLP logs request into ``(tenant, pyarrow.RecordBatch)`` pairs."""
+
+def flatten_otlp_spans(
+    body: bytes,
+    *,
+    tenant_attribute: str,
+    encoding: str = "auto",
+    compression: str = "auto",
+    max_decompressed_bytes: int = 67108864,
+) -> list[tuple[str | None, Any]]:
+    """Flatten an OTLP traces request into ``(tenant, pyarrow.RecordBatch)`` pairs."""

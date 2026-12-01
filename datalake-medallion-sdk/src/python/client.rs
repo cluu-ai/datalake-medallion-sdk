@@ -396,106 +396,65 @@ impl PyBronzeIngestionClient {
         compression: &str,
         max_decompressed_bytes: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.parts.registry.get(contract)?;
-        let options = super::otel::otlp_options(
-            tenant_attribute,
-            encoding,
-            compression,
-            max_decompressed_bytes,
-        )?;
-        // Borrowed from the immutable `bytes` objects: no copy.
-        let slices: Vec<&[u8]> = bodies.iter().map(PyBytesMethods::as_bytes).collect();
-        let flattened = py.detach(|| crate::otel::flatten_logs_many(&slices, &options))?;
-        let encoding = super::otel::encoding_summary(&flattened.encodings);
-        let mut requests = Vec::with_capacity(flattened.tenants.len());
-        // A tenant that cannot be resolved fails alone; the others go on.
-        let mut unresolved = Vec::new();
-        for group in flattened.tenants {
-            let profile = match resolve
-                .call1((group.tenant.clone(),))
-                .and_then(|p| self.resolve(&p))
-            {
-                Ok(profile) => profile,
-                Err(e) => {
-                    unresolved.push(OtelOutcome {
-                        tenant: group.tenant,
-                        sources: group.sources,
-                        report: Err(OtelError::Python(e)),
-                    });
-                    continue;
-                }
-            };
-            let mut request =
-                IngestRequest::new(profile, contract, RecordSource::Arrow(vec![group.batch]));
-            if let Some(id) = &batch_id {
-                request = request.with_batch_id(id.clone());
-            }
-            if let Some(hook) = self.hooks.get(contract) {
-                request = request.with_hook(Arc::clone(hook));
-            }
-            requests.push((group.tenant, group.sources, request));
-        }
-        let malformed = flattened.malformed;
-        let parts = Arc::clone(&self.parts);
-        let cell = Arc::clone(&self.pipeline);
-        future_into_py(py, async move {
-            let pipeline = cell
-                .get_or_try_init(|| async {
-                    let storage = S3Storage::connect(parts.s3.clone()).await;
-                    BronzePipeline::new(
-                        Arc::clone(&parts.registry),
-                        Arc::new(storage),
-                        parts.config.clone(),
-                    )
-                    .map(Arc::new)
-                })
-                .await?;
-            let worker = Arc::clone(pipeline);
-            let prepared = tokio::task::spawn_blocking(move || {
-                requests
-                    .into_iter()
-                    .map(|(tenant, sources, request)| (tenant, sources, worker.prepare(request)))
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|e| {
-                DatalakeError::storage("runtime", format!("validation task failed: {e}"))
-            })?;
-            let mut commits = tokio::task::JoinSet::new();
-            for (index, (tenant, sources, batch)) in prepared.into_iter().enumerate() {
-                let pipeline = Arc::clone(pipeline);
-                commits.spawn(async move {
-                    let report = match batch {
-                        Ok(batch) => pipeline.commit_with_retries(&batch, 4).await,
-                        Err(e) => Err(e),
-                    }
-                    .map_err(OtelError::Datalake);
-                    (
-                        index,
-                        OtelOutcome {
-                            tenant,
-                            sources,
-                            report,
-                        },
-                    )
-                });
-            }
-            let mut done = Vec::with_capacity(commits.len());
-            while let Some(finished) = commits.join_next().await {
-                done.push(finished.map_err(|e| {
-                    DatalakeError::storage("runtime", format!("upload task failed: {e}"))
-                })?);
-            }
-            done.sort_unstable_by_key(|(index, _)| *index);
-            let mut outcomes: Vec<OtelOutcome> = done.into_iter().map(|(_, o)| o).collect();
-            outcomes.extend(unresolved);
-            outcomes.extend(malformed.into_iter().map(|(index, e)| OtelOutcome {
-                tenant: None,
-                sources: vec![index],
-                report: Err(OtelError::Datalake(e)),
-            }));
-            Ok((outcomes, encoding))
-        })
+        ingest_otel(
+            self,
+            py,
+            &bodies,
+            contract,
+            resolve,
+            batch_id,
+            &super::otel::otlp_options(
+                tenant_attribute,
+                encoding,
+                compression,
+                max_decompressed_bytes,
+            )?,
+            crate::otel::flatten_logs_many,
+        )
+    }
+
+    /// `ingest_otel_logs` for OTLP traces requests: one row per span, with
+    /// the tenant on the resource or on the span.
+    #[pyo3(signature = (
+        bodies,
+        *,
+        contract,
+        tenant_attribute,
+        resolve,
+        batch_id = None,
+        encoding = "auto",
+        compression = "auto",
+        // otel::DEFAULT_MAX_DECOMPRESSED_BYTES, as a literal for the Python signature.
+        max_decompressed_bytes = 67_108_864,
+    ))]
+    #[allow(clippy::too_many_arguments)] // Python keyword arguments.
+    fn ingest_otel_spans<'py>(
+        &self,
+        py: Python<'py>,
+        bodies: Vec<Bound<'py, PyBytes>>,
+        contract: &str,
+        tenant_attribute: &str,
+        resolve: &Bound<'py, PyAny>,
+        batch_id: Option<String>,
+        encoding: &str,
+        compression: &str,
+        max_decompressed_bytes: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        ingest_otel(
+            self,
+            py,
+            &bodies,
+            contract,
+            resolve,
+            batch_id,
+            &super::otel::otlp_options(
+                tenant_attribute,
+                encoding,
+                compression,
+                max_decompressed_bytes,
+            )?,
+            crate::otel::flatten_spans_many,
+        )
     }
 
     /// Ingests input of any size with bounded memory: validated in chunks,
@@ -624,6 +583,117 @@ impl PyBronzeIngestionClient {
             p.tenants.as_ref().map_or(0, |t| t.len())
         )
     }
+}
+
+/// Flattens OTLP requests of one signal with `flatten` and ingests each
+/// tenant's rows: the shared path of `ingest_otel_logs` and
+/// `ingest_otel_spans` (see the first for the result).
+#[allow(clippy::too_many_arguments)]
+fn ingest_otel<'py>(
+    client: &PyBronzeIngestionClient,
+    py: Python<'py>,
+    bodies: &[Bound<'py, PyBytes>],
+    contract: &str,
+    resolve: &Bound<'py, PyAny>,
+    batch_id: Option<String>,
+    options: &crate::otel::OtlpOptions,
+    flatten: fn(
+        &[&[u8]],
+        &crate::otel::OtlpOptions,
+    ) -> Result<crate::otel::FlattenedRequests, DatalakeError>,
+) -> PyResult<Bound<'py, PyAny>> {
+    client.parts.registry.get(contract)?;
+    // Borrowed from the immutable `bytes` objects: no copy.
+    let slices: Vec<&[u8]> = bodies.iter().map(PyBytesMethods::as_bytes).collect();
+    let flattened = py.detach(|| flatten(&slices, options))?;
+    let encoding = super::otel::encoding_summary(&flattened.encodings);
+    let mut requests = Vec::with_capacity(flattened.tenants.len());
+    // A tenant that cannot be resolved fails alone; the others go on.
+    let mut unresolved = Vec::new();
+    for group in flattened.tenants {
+        let profile = match resolve
+            .call1((group.tenant.clone(),))
+            .and_then(|p| client.resolve(&p))
+        {
+            Ok(profile) => profile,
+            Err(e) => {
+                unresolved.push(OtelOutcome {
+                    tenant: group.tenant,
+                    sources: group.sources,
+                    report: Err(OtelError::Python(e)),
+                });
+                continue;
+            }
+        };
+        let mut request =
+            IngestRequest::new(profile, contract, RecordSource::Arrow(vec![group.batch]));
+        if let Some(id) = &batch_id {
+            request = request.with_batch_id(id.clone());
+        }
+        if let Some(hook) = client.hooks.get(contract) {
+            request = request.with_hook(Arc::clone(hook));
+        }
+        requests.push((group.tenant, group.sources, request));
+    }
+    let malformed = flattened.malformed;
+    let parts = Arc::clone(&client.parts);
+    let cell = Arc::clone(&client.pipeline);
+    future_into_py(py, async move {
+        let pipeline = cell
+            .get_or_try_init(|| async {
+                let storage = S3Storage::connect(parts.s3.clone()).await;
+                BronzePipeline::new(
+                    Arc::clone(&parts.registry),
+                    Arc::new(storage),
+                    parts.config.clone(),
+                )
+                .map(Arc::new)
+            })
+            .await?;
+        let worker = Arc::clone(pipeline);
+        let prepared = tokio::task::spawn_blocking(move || {
+            requests
+                .into_iter()
+                .map(|(tenant, sources, request)| (tenant, sources, worker.prepare(request)))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|e| DatalakeError::storage("runtime", format!("validation task failed: {e}")))?;
+        let mut commits = tokio::task::JoinSet::new();
+        for (index, (tenant, sources, batch)) in prepared.into_iter().enumerate() {
+            let pipeline = Arc::clone(pipeline);
+            commits.spawn(async move {
+                let report = match batch {
+                    Ok(batch) => pipeline.commit_with_retries(&batch, 4).await,
+                    Err(e) => Err(e),
+                }
+                .map_err(OtelError::Datalake);
+                (
+                    index,
+                    OtelOutcome {
+                        tenant,
+                        sources,
+                        report,
+                    },
+                )
+            });
+        }
+        let mut done = Vec::with_capacity(commits.len());
+        while let Some(finished) = commits.join_next().await {
+            done.push(finished.map_err(|e| {
+                DatalakeError::storage("runtime", format!("upload task failed: {e}"))
+            })?);
+        }
+        done.sort_unstable_by_key(|(index, _)| *index);
+        let mut outcomes: Vec<OtelOutcome> = done.into_iter().map(|(_, o)| o).collect();
+        outcomes.extend(unresolved);
+        outcomes.extend(malformed.into_iter().map(|(index, e)| OtelOutcome {
+            tenant: None,
+            sources: vec![index],
+            report: Err(OtelError::Datalake(e)),
+        }));
+        Ok((outcomes, encoding))
+    })
 }
 
 impl PyBronzeIngestionClient {

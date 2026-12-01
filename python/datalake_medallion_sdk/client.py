@@ -113,6 +113,15 @@ class ClientOptions(TypedDict, total=False):
     :meth:`LakeReader.changes` instead of listing data objects. Default off."""
 
 
+def _reports(outcomes: list[TenantOutcome]) -> dict[str, IngestReport]:
+    """The reports by tenant id; every tenant was attempted, so the first
+    failure is raised after all of them."""
+    for outcome in outcomes:
+        if outcome.error is not None:
+            raise outcome.error
+    return {o.report.tenant_id: o.report for o in outcomes if o.report is not None}
+
+
 class BronzeIngestionClient:
     """Validating Bronze writer for S3 and S3-compatible object stores.
 
@@ -250,6 +259,7 @@ class BronzeIngestionClient:
             As :meth:`ingest` otherwise.
         """
         outcomes = await self._ingest_otel(
+            "logs",
             payload if isinstance(payload, list) else [payload],
             contract=contract,
             tenant_attribute=tenant_attribute,
@@ -259,11 +269,7 @@ class BronzeIngestionClient:
             compression=compression,
             max_decompressed_mb=max_decompressed_mb,
         )
-        # Every tenant was attempted; report the first failure after all.
-        for outcome in outcomes:
-            if outcome.error is not None:
-                raise outcome.error
-        return {o.report.tenant_id: o.report for o in outcomes if o.report is not None}
+        return _reports(outcomes)
 
     @traced("ingest_otel_log_batch", layer="bronze")
     async def ingest_otel_log_batch(
@@ -291,6 +297,85 @@ class BronzeIngestionClient:
         compression.
         """
         return await self._ingest_otel(
+            "logs",
+            payloads,
+            contract=contract,
+            tenant_attribute=tenant_attribute,
+            default_tenant=default_tenant,
+            batch_id=batch_id,
+            encoding=encoding,
+            compression=compression,
+            max_decompressed_mb=max_decompressed_mb,
+        )
+
+    @traced("ingest_otel_spans", layer="bronze")
+    async def ingest_otel_spans(
+        self,
+        payload: OtlpPayload | list[OtlpPayload],
+        *,
+        contract: str,
+        tenant_attribute: str = "tenant.id",
+        default_tenant: TenantProfile | str | None = None,
+        batch_id: str | None = None,
+        encoding: OtlpEncoding = "auto",
+        compression: OtlpCompression = "auto",
+        max_decompressed_mb: int = 64,
+    ) -> dict[str, IngestReport]:
+        """Ingest an OTLP traces request for every tenant it contains.
+
+        The traces counterpart of :meth:`ingest_otel_logs`, with the same
+        encodings, compression, limits, ``batch_id`` and error handling. The
+        request is OTLP/protobuf (a serialized ``ExportTraceServiceRequest``)
+        or OTLP/JSON. Spans are flattened to the columns of
+        :func:`datalake_medallion_sdk.otel.spans_contract`, one row per span,
+        and grouped by the resource attribute ``tenant_attribute`` or, when
+        the resource has none, the span's own attribute of that name (as a
+        multi-tenant API sets it per request); span events and links never
+        decide the tenant. Spans without one go to ``default_tenant``.
+
+        Raises:
+            MalformedPayloadError: the request cannot be decompressed or is
+                not a valid OTLP traces request (``PayloadTooLargeError`` when
+                it expands beyond ``max_decompressed_mb``).
+            TenantViolationError: a tenant is unknown, or spans have no
+                tenant and there is no ``default_tenant``. The other tenants
+                are written first.
+            As :meth:`ingest` otherwise.
+        """
+        outcomes = await self._ingest_otel(
+            "traces",
+            payload if isinstance(payload, list) else [payload],
+            contract=contract,
+            tenant_attribute=tenant_attribute,
+            default_tenant=default_tenant,
+            batch_id=batch_id,
+            encoding=encoding,
+            compression=compression,
+            max_decompressed_mb=max_decompressed_mb,
+        )
+        return _reports(outcomes)
+
+    @traced("ingest_otel_span_batch", layer="bronze")
+    async def ingest_otel_span_batch(
+        self,
+        payloads: Sequence[OtlpPayload],
+        *,
+        contract: str,
+        tenant_attribute: str = "tenant.id",
+        default_tenant: TenantProfile | str | None = None,
+        batch_id: str | None = None,
+        encoding: OtlpEncoding = "auto",
+        compression: OtlpCompression = "auto",
+        max_decompressed_mb: int = 64,
+    ) -> list[TenantOutcome]:
+        """Ingest several OTLP traces requests (one queue or stream batch).
+
+        The traces counterpart of :meth:`ingest_otel_log_batch`: one
+        :class:`TenantOutcome` per tenant and per unreadable request, never
+        raising for one tenant.
+        """
+        return await self._ingest_otel(
+            "traces",
             payloads,
             contract=contract,
             tenant_attribute=tenant_attribute,
@@ -303,6 +388,7 @@ class BronzeIngestionClient:
 
     async def _ingest_otel(
         self,
+        signal: Literal["logs", "traces"],
         payloads: Sequence[OtlpPayload],
         *,
         contract: str,
@@ -319,13 +405,17 @@ class BronzeIngestionClient:
             if tenant_id is not None:
                 return self._resolve(tenant_id)
             if default_tenant is None:
+                items = "log records" if signal == "logs" else "spans"
                 raise TenantViolationError(
-                    f"tenant violation: log records without the {tenant_attribute!r} "
+                    f"tenant violation: {items} without the {tenant_attribute!r} "
                     "attribute and no default_tenant"
                 )
             return self._resolve(default_tenant)
 
-        raw, detected = await self._native.ingest_otel_logs(
+        native = (
+            self._native.ingest_otel_logs if signal == "logs" else self._native.ingest_otel_spans
+        )
+        raw, detected = await native(
             [otlp_bytes(p, encoding=encoding) for p in payloads],
             contract=contract,
             tenant_attribute=tenant_attribute,
@@ -336,6 +426,7 @@ class BronzeIngestionClient:
             max_decompressed_bytes=max_decompressed_mb * _MIB,
         )
         set_span_attribute("datalake.otlp.encoding", detected)
+        set_span_attribute("datalake.otlp.signal", signal)
         return [TenantOutcome(t, list(s), r, e) for t, s, r, e in raw]
 
     @traced("ingest_stream", layer="bronze")
