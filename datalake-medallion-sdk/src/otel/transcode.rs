@@ -1,4 +1,4 @@
-//! OTLP/JSON logs requests re-encoded as OTLP/protobuf, for tests and
+//! OTLP/JSON logs and traces requests re-encoded as OTLP/protobuf, for tests and
 //! benchmarks: the same logical request in both encodings. Only depends on
 //! `serde_json` and `base64`, so examples include it with `#[path]`.
 
@@ -178,5 +178,171 @@ fn any(out: &mut Vec<u8>, v: &Value) {
             .decode(b)
             .unwrap_or_default();
         bytes(out, 7, &decoded);
+    }
+}
+
+fn fixed64(out: &mut Vec<u8>, field: u64, v: u64) {
+    key(out, field, 1);
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn fixed32(out: &mut Vec<u8>, field: u64, v: u64) {
+    key(out, field, 5);
+    out.extend_from_slice(&u32::try_from(v).unwrap_or(0).to_le_bytes());
+}
+
+/// An enum as a number or its protobuf name.
+fn enum_number(v: &Value) -> Option<u64> {
+    uint(v).or_else(|| {
+        let names = [
+            ("SPAN_KIND_UNSPECIFIED", 0),
+            ("SPAN_KIND_INTERNAL", 1),
+            ("SPAN_KIND_SERVER", 2),
+            ("SPAN_KIND_CLIENT", 3),
+            ("SPAN_KIND_PRODUCER", 4),
+            ("SPAN_KIND_CONSUMER", 5),
+            ("STATUS_CODE_UNSET", 0),
+            ("STATUS_CODE_OK", 1),
+            ("STATUS_CODE_ERROR", 2),
+        ];
+        let name = v.as_str()?;
+        names.iter().find(|(n, _)| *n == name).map(|&(_, n)| n)
+    })
+}
+
+/// The protobuf `ExportTraceServiceRequest` of an OTLP/JSON traces request.
+pub fn spans_request(json: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    for resource_spans in list(get(json, "resourceSpans", "resource_spans")) {
+        message(&mut out, 1, |m| {
+            if let Some(resource) = resource_spans.get("resource") {
+                message(m, 1, |m| {
+                    for kv in list(resource.get("attributes")) {
+                        message(m, 1, |m| key_value(m, kv));
+                    }
+                });
+            }
+            for scope_spans in list(get(resource_spans, "scopeSpans", "scope_spans")) {
+                message(m, 2, |m| {
+                    if let Some(scope) = scope_spans.get("scope") {
+                        message(m, 1, |m| {
+                            if let Some(name) = scope.get("name").and_then(Value::as_str) {
+                                bytes(m, 1, name.as_bytes());
+                            }
+                            if let Some(version) = scope.get("version").and_then(Value::as_str) {
+                                bytes(m, 2, version.as_bytes());
+                            }
+                        });
+                    }
+                    for span in list(scope_spans.get("spans")) {
+                        message(m, 2, |m| write_span(m, span));
+                    }
+                });
+            }
+        });
+    }
+    out
+}
+
+fn write_span(out: &mut Vec<u8>, v: &Value) {
+    let text = |camel, snake| get(v, camel, snake).and_then(Value::as_str);
+    let number = |camel, snake| get(v, camel, snake).and_then(uint);
+    if let Some(id) = text("traceId", "trace_id") {
+        bytes(out, 1, &hex(id));
+    }
+    if let Some(id) = text("spanId", "span_id") {
+        bytes(out, 2, &hex(id));
+    }
+    if let Some(s) = text("traceState", "trace_state") {
+        bytes(out, 3, s.as_bytes());
+    }
+    if let Some(id) = text("parentSpanId", "parent_span_id") {
+        bytes(out, 4, &hex(id));
+    }
+    if let Some(name) = v.get("name").and_then(Value::as_str) {
+        bytes(out, 5, name.as_bytes());
+    }
+    if let Some(kind) = v.get("kind").and_then(enum_number) {
+        key(out, 6, 0);
+        varint(out, kind);
+    }
+    if let Some(t) = number("startTimeUnixNano", "start_time_unix_nano") {
+        fixed64(out, 7, t);
+    }
+    if let Some(t) = number("endTimeUnixNano", "end_time_unix_nano") {
+        fixed64(out, 8, t);
+    }
+    for kv in list(v.get("attributes")) {
+        message(out, 9, |m| key_value(m, kv));
+    }
+    if let Some(n) = number("droppedAttributesCount", "dropped_attributes_count") {
+        key(out, 10, 0);
+        varint(out, n);
+    }
+    for event in list(v.get("events")) {
+        message(out, 11, |m| {
+            if let Some(t) = get(event, "timeUnixNano", "time_unix_nano").and_then(uint) {
+                fixed64(m, 1, t);
+            }
+            if let Some(name) = event.get("name").and_then(Value::as_str) {
+                bytes(m, 2, name.as_bytes());
+            }
+            for kv in list(event.get("attributes")) {
+                message(m, 3, |m| key_value(m, kv));
+            }
+            if let Some(n) =
+                get(event, "droppedAttributesCount", "dropped_attributes_count").and_then(uint)
+            {
+                key(m, 4, 0);
+                varint(m, n);
+            }
+        });
+    }
+    if let Some(n) = number("droppedEventsCount", "dropped_events_count") {
+        key(out, 12, 0);
+        varint(out, n);
+    }
+    for link in list(v.get("links")) {
+        message(out, 13, |m| {
+            if let Some(id) = get(link, "traceId", "trace_id").and_then(Value::as_str) {
+                bytes(m, 1, &hex(id));
+            }
+            if let Some(id) = get(link, "spanId", "span_id").and_then(Value::as_str) {
+                bytes(m, 2, &hex(id));
+            }
+            if let Some(s) = get(link, "traceState", "trace_state").and_then(Value::as_str) {
+                bytes(m, 3, s.as_bytes());
+            }
+            for kv in list(link.get("attributes")) {
+                message(m, 4, |m| key_value(m, kv));
+            }
+            if let Some(n) =
+                get(link, "droppedAttributesCount", "dropped_attributes_count").and_then(uint)
+            {
+                key(m, 5, 0);
+                varint(m, n);
+            }
+            if let Some(flags) = link.get("flags").and_then(uint) {
+                fixed32(m, 6, flags);
+            }
+        });
+    }
+    if let Some(n) = number("droppedLinksCount", "dropped_links_count") {
+        key(out, 14, 0);
+        varint(out, n);
+    }
+    if let Some(status) = v.get("status") {
+        message(out, 15, |m| {
+            if let Some(msg) = status.get("message").and_then(Value::as_str) {
+                bytes(m, 2, msg.as_bytes());
+            }
+            if let Some(code) = status.get("code").and_then(enum_number) {
+                key(m, 3, 0);
+                varint(m, code);
+            }
+        });
+    }
+    if let Some(flags) = v.get("flags").and_then(uint) {
+        fixed32(out, 16, flags);
     }
 }

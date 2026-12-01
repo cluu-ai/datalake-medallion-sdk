@@ -10,7 +10,7 @@ use std::io::{Read, Write as _};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int64Builder, StringBuilder};
+use arrow::array::{ArrayRef, Float64Builder, Int64Builder, StringBuilder};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Datelike, Timelike};
@@ -208,6 +208,8 @@ pub(super) enum Column {
     /// JSON text (structured values and attribute maps).
     Json,
     Int,
+    /// 64-bit float (`number` in the contract).
+    Float,
 }
 
 /// Columns of a signal, in order: its contract and its rows come from them.
@@ -222,9 +224,12 @@ pub(super) fn properties(columns: Columns) -> Map<String, Value> {
                 json!({"type": "string", "format": "date-time", "x-dl-type": "timestamp"})
             }
             (_, Column::Int) => json!({"type": "integer"}),
+            (_, Column::Float) => json!({"type": "number"}),
             (_, Column::Json) => json!({"type": "string", "contentMediaType": "application/json"}),
             ("trace_id", _) => json!({"type": "string", "pattern": "^[0-9a-f]{32}$"}),
-            ("span_id", _) => json!({"type": "string", "pattern": "^[0-9a-f]{16}$"}),
+            ("span_id" | "parent_span_id", _) => {
+                json!({"type": "string", "pattern": "^[0-9a-f]{16}$"})
+            }
             _ => json!({"type": "string"}),
         };
         properties.insert(name.to_owned(), property);
@@ -259,12 +264,13 @@ pub(super) fn contract(
     contract
 }
 
-/// Builders of one tenant's rows: text columns (time, text and JSON) and
-/// integer columns, each in column order.
+/// Builders of one tenant's rows: text columns (time, text and JSON),
+/// integer and float columns, each in column order.
 pub(super) struct Rows {
     columns: Columns,
     pub(super) text: Vec<StringBuilder>,
     pub(super) ints: Vec<Int64Builder>,
+    pub(super) floats: Vec<Float64Builder>,
 }
 
 impl Rows {
@@ -272,28 +278,39 @@ impl Rows {
         let count = |kind: fn(Column) -> bool| columns.iter().filter(|(_, c)| kind(*c)).count();
         Self {
             columns,
-            text: (0..count(|c| c != Column::Int))
+            text: (0..count(|c| !matches!(c, Column::Int | Column::Float)))
                 .map(|_| StringBuilder::new())
                 .collect(),
             ints: (0..count(|c| c == Column::Int))
                 .map(|_| Int64Builder::new())
                 .collect(),
+            floats: (0..count(|c| c == Column::Float))
+                .map(|_| Float64Builder::new())
+                .collect(),
         }
     }
 
     fn finish(mut self) -> Result<RecordBatch, DatalakeError> {
-        let (mut t, mut i) = (0, 0);
+        let (mut t, mut i, mut f) = (0, 0, 0);
         let mut fields = Vec::with_capacity(self.columns.len());
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.columns.len());
         for &(name, column) in self.columns {
-            if column == Column::Int {
-                fields.push(Field::new(name, DataType::Int64, true));
-                arrays.push(Arc::new(self.ints[i].finish()));
-                i += 1;
-            } else {
-                fields.push(Field::new(name, DataType::Utf8, true));
-                arrays.push(Arc::new(self.text[t].finish()));
-                t += 1;
+            match column {
+                Column::Int => {
+                    fields.push(Field::new(name, DataType::Int64, true));
+                    arrays.push(Arc::new(self.ints[i].finish()));
+                    i += 1;
+                }
+                Column::Float => {
+                    fields.push(Field::new(name, DataType::Float64, true));
+                    arrays.push(Arc::new(self.floats[f].finish()));
+                    f += 1;
+                }
+                Column::Time | Column::Text | Column::Json => {
+                    fields.push(Field::new(name, DataType::Utf8, true));
+                    arrays.push(Arc::new(self.text[t].finish()));
+                    t += 1;
+                }
             }
         }
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
@@ -612,6 +629,24 @@ pub(super) fn attributes_json(
     }
     push_key_values(out, items, 1)?;
     Ok(true)
+}
+
+/// Adds `"key":count` members for the counts above zero to the JSON object
+/// in `out` (an empty `out` has no object yet).
+pub(super) fn push_counts(out: &mut Vec<u8>, counts: &[(&str, u64)]) {
+    for &(key, count) in counts {
+        if count == 0 {
+            continue;
+        }
+        if out.is_empty() {
+            out.push(b'{');
+        } else {
+            out.pop(); // the closing brace
+            out.push(b',');
+        }
+        push_json_str(out, key);
+        let _ = write!(out, ":{count}}}");
+    }
 }
 
 /// The string value of attribute `key`.

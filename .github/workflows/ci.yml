@@ -230,6 +230,8 @@ jobs:
       # Short smoke run; fuzz.yml runs every target for longer.
       - working-directory: datalake-medallion-sdk
         run: cargo +nightly fuzz run otlp_logs -- -max_total_time=60 -rss_limit_mb=2048
+      - working-directory: datalake-medallion-sdk
+        run: cargo +nightly fuzz run otlp_spans -- -max_total_time=60 -rss_limit_mb=2048
 
   coverage:
     name: Coverage (llvm-cov)
