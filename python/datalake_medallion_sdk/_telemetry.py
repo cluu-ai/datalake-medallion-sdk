@@ -7,11 +7,13 @@ OpenTelemetry SDK (or none, which makes every call a no-op) decides where
 the data goes. Without the package every call here is a no-op.
 
 Spans (kind ``INTERNAL``): ``datalake.ingest``, ``datalake.ingest_stream``,
-``datalake.ingest_file``, ``datalake.ingest_otel_logs``, ``datalake.read``,
-``datalake.changes``; attributes ``tenant.id``, ``datalake.contract``,
-``datalake.data_type``, ``datalake.layer``, ``datalake.batch_id`` and the
-record counts, plus ``datalake.otlp.encoding`` (``json``, ``protobuf`` or
-``mixed``) on the OTLP log ingestion spans.
+``datalake.ingest_file``, ``datalake.ingest_otel_logs``,
+``datalake.ingest_otel_spans``, ``datalake.read``, ``datalake.changes``;
+attributes ``tenant.id``, ``datalake.contract``, ``datalake.data_type``,
+``datalake.layer``, ``datalake.batch_id`` and the record counts, plus
+``datalake.otlp.encoding`` (``json``, ``protobuf`` or ``mixed``) and
+``datalake.otlp.signal`` (``logs`` or ``traces``) on the OTLP ingestion
+spans.
 
 Metrics: ``datalake.records`` (counter, ``{record}``, attribute
 ``datalake.outcome`` = ``ok`` or ``quarantined``), ``datalake.bytes``
