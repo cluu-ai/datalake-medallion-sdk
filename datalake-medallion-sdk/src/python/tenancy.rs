@@ -716,3 +716,14 @@ impl PyPiiDecryptor {
         format!("{:?}", self.inner)
     }
 }
+
+/// The tenant id if it is valid (3 to 63 characters of `[a-z0-9_-]`, no
+/// leading, trailing or doubled separators, not a reserved word).
+///
+/// # Errors
+///
+/// `TenantViolationError` naming the rule that failed.
+#[pyfunction]
+pub(crate) fn validate_tenant_id(tenant_id: &str) -> PyResult<String> {
+    Ok(TenantId::new(tenant_id)?.into_string())
+}

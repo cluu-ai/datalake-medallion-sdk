@@ -26,5 +26,6 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(otel::otel_spans_contract, m)?)?;
     m.add_function(wrap_pyfunction!(otel::flatten_otlp_spans, m)?)?;
     m.add_function(wrap_pyfunction!(otel::batch_id_for, m)?)?;
+    m.add_function(wrap_pyfunction!(tenancy::validate_tenant_id, m)?)?;
     Ok(())
 }
