@@ -40,6 +40,24 @@ Writes Bronze objects and quarantine objects for tenant `acme-001`. With `PiiPro
 
 The last resource is only needed with `manifests=True` (commit manifests live under `_manifests/` at the root of the Bronze location). These paths are for the default `partition_order="tenant_first"`. With `data_type_first` the tenant partition comes after `data_type=`, so use `bronze/data_type=*/tenant_id=acme-001/*`.
 
+### Lambda recipe: landing bucket and queue
+
+The recipe in `examples/aws_lambda_handler.py` also reads the objects that S3 announces (for example where the Collector's `awss3exporter` writes OTLP logs and traces) and consumes the notification queue. Add to the ingestion role, besides `AWSLambdaSQSQueueExecutionRole` or the equivalent statements:
+
+```json
+{
+  "Sid": "ReadLanding",
+  "Effect": "Allow",
+  "Action": "s3:GetObject",
+  "Resource": [
+    "arn:aws:s3:::acme-landing/otel/logs/*",
+    "arn:aws:s3:::acme-landing/otel/traces/*"
+  ]
+}
+```
+
+Only the prefixes the recipe routes need to be readable; the landing bucket needs no write access from this role.
+
 ## Reader (`LakeReader`)
 
 Lists and reads tenant `acme-001`'s data in every layer. Add the location of each shared Iceberg table the tenant reads; the reader still filters those tables to the tenant.

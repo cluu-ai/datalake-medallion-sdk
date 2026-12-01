@@ -162,6 +162,30 @@ OTLP/protobuf on AWS (Lambda 10 GB / 6 vCPU, S3 in the same region; 0.4.0rc1 and
 
 Requests of a batch are flattened in parallel. OTLP is read into typed structures with borrowed strings, and the rows take the columnar validation path; the first implementation, which built a JSON tree per record and fell back to the row path, took 3.98 s for the single request.
 
+### Traces (local, 0.5.0)
+
+`otel_throughput -- 200000 4 100 <encoding> <compression> traces`: spans with 3 attributes, a parent, a kind and a status; one in ten also carries 2 events and a link. Same machine and method as above, medians of 3 runs.
+
+| 200 k spans, 100 requests, 4 tenants | Size | Flatten | Total |
+|---|---|---|---|
+| OTLP/JSON | 87 MiB | 0.18 s | 0.30 s |
+| OTLP/protobuf | 31 MiB | **0.089 s** | **0.21 s** |
+| OTLP/protobuf + zstd | 5.2 MiB | 0.091 s | 0.21 s |
+
+- Every run wrote the 200 k spans. A span costs about 30 % more than a log record of the same benchmark (OTLP/protobuf total 0.21 s against 0.165 s for 200 k records): it has more columns, two of them times, and events and links rendered as JSON.
+- **Logs against 0.4.1** (the shared OTLP core was split for traces): 7 alternating runs, medians. Flatten JSON +6.6 %, protobuf +1.5 %, protobuf + zstd +5.0 %; total JSON −1.9 %, protobuf −7.8 %, protobuf + zstd −3.1 %. Within run-to-run noise.
+
+### CloudWatch lines in the Lambda recipe
+
+`cloudwatch_to_otlp` turns a subscription payload into an OTLP/JSON request in Python before the SDK reads it. 10 000 lines, medians of 7:
+
+| Lines | Payload | Python time |
+|---|---|---|
+| Text (the whole line is the body) | 1.4 MiB | 45 ms |
+| Structured JSON (13 fields, mapped field by field) | 4.6 MiB | 475 ms |
+
+Parsing each line, building its attributes and writing the request are spread evenly; `orjson` would save about a third but parses some lines differently from the standard library, so the recipe keeps `json`. About 48 µs per structured line is negligible for the logs of batch jobs (a few lines per step); export high volumes as OTLP instead of through CloudWatch.
+
 ---
 
 ## Reading: `LakeReader`

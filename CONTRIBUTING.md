@@ -22,12 +22,15 @@ Run before opening a pull request; CI runs the same commands.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo test --all-targets && cargo test --doc
 ruff format --check python pytests && ruff check python pytests
 mypy && python -m mypy.stubtest datalake_medallion_sdk._core
 pytest pytests
 cargo deny check
 ```
+
+Fuzz targets (nightly, `cargo install cargo-fuzz`): `contract_compile`, `otlp_logs` and `otlp_spans`, run from `datalake-medallion-sdk/` with `cargo +nightly fuzz run <target> -- -max_total_time=60`; `fuzz.yml` runs every target weekly.
 
 The Rust integration test against LocalStack (optional, needs Docker) is ignored by default: `AWS_ENDPOINT_URL=http://localhost:4566 cargo test --lib -- --ignored`.
 
@@ -57,7 +60,7 @@ Changes are judged against these goals; a change that trades one away needs a st
 Each release (and each pull request that touches the paths involved) must show:
 
 1. **Every declared option works in the shipped artifact.** Settings a contract or call can choose (codecs, types, modes) come from one list in the code, and tests run through that list in Rust *and* against the built wheel in Python. Cargo features that back an option are listed in `Cargo.toml`, not left to defaults.
-2. **No performance regression.** Throughput and peak memory are compared with the previous release on the same machine, old and new builds run back to back and alternated (`examples/stream_throughput.rs`, `examples/compression_bench.rs`). Network or emulator time is measured separately from the SDK's own time.
+2. **No performance regression.** Throughput and peak memory are compared with the previous release on the same machine, old and new builds run back to back and alternated (`examples/stream_throughput.rs`, `examples/otel_throughput.rs` for OTLP logs and traces, `examples/compression_bench.rs`). Network or emulator time is measured separately from the SDK's own time.
 3. **Both languages covered.** New behaviour has Rust tests and Python tests; `.pyi` stubs match (`stubtest`).
 4. **Docs match behaviour.** README and `docs/` describe new options with their defaults; published benchmark numbers use generic hardware descriptions and contain no account ids, bucket names, ARNs or other environment details.
 

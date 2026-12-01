@@ -6,7 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+OpenTelemetry traces: spans are flattened, checked and written per tenant like logs, from the same sources, and structured logs from CloudWatch keep their tenant and trace context. Logs are as fast as in 0.4.1.
+
+### Added
+
+- OTLP traces: `ingest_otel_spans` and `ingest_otel_span_batch` read `ExportTraceServiceRequest` in OTLP/protobuf or OTLP/JSON, optionally gzip or zstd compressed, with the guarantees of the logs methods: one write per tenant, `batch_id` idempotency, per-tenant outcomes, the same decompression limit and nesting depth. `otel.spans_contract()` (contract `otel/spans/1.0.0`) and `otel.flatten_spans()` complete the API. One row per span: start and end time, exact `duration_ms`, ids, trace state, flags, name, `kind` and `status_code` as text, status message, service, scope, attributes, resource attributes, events and links as JSON. Counts of dropped attributes, events and links become `otel.dropped_*` attributes. The tenant is the resource attribute or, without one, the span's own attribute. Without the network, 200 k spans are ingested in 0.21 s from OTLP/protobuf and 0.30 s from OTLP/JSON.
+- Rust: `otel::flatten_spans`, `otel::flatten_spans_many`, `otel::spans_contract` and `TenantSpans`; `otel::TenantBatch`, of which `TenantLogs` is now an alias.
+- `validate_tenant_id(tenant_id)`: the tenant id rules of the SDK, for use before routing data by a tenant field.
+- Span attribute `datalake.otlp.signal` (`logs` or `traces`) on the OTLP ingestion spans.
+- Lambda recipe: OTLP traces next to logs. S3 objects follow `routes` by key prefix (for example `otel/traces/`), an SQS message may carry an `otlp.signal` attribute, and each signal has its contract (`contracts=`). The signal is configured, never guessed from the bytes; an unknown signal is reported as a failed message.
+- `fuzz.yml`: the OTLP traces reader is fuzzed with the logs reader. `examples/otel_throughput.rs` measures traces too.
+
 ### Changed
+
+- Lambda recipe: a CloudWatch line that is a JSON object becomes a full log record (time, severity, body, scope, service, trace context and typed attributes) and its `tenant.id` decides the tenant of that line, ahead of the log group's. A line with an invalid tenant id goes to the default tenant with `tenant.rejected`. Lines that are not JSON objects are ingested as before.
+- `deny.toml` reports unmaintained and unsound advisories for every crate in the graph: cargo-deny 0.22 narrowed the default to workspace crates, which would have stopped reporting `chrono-tz`.
 
 - JSON Schema validation uses `jsonschema` 0.63. Contract checks run at the same speed (within ±8 % in an alternating benchmark), and the update fixes regular expressions that gave up being counted as non-matches and stack overflows on `$ref` cycles. `date-time`, `date` and `time` values now follow RFC 3339 strictly: a value with a sign, comma or slash where a digit belongs, accepted before, is quarantined.
 
