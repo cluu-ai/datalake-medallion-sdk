@@ -4,8 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.5.x (including pre-releases) | yes |
-| 0.4.x | security fixes until 0.5.0 stabilizes |
+| 0.5.x | yes |
+| 0.4.x | critical security fixes only |
+| < 0.4 | no |
 
 ## Reporting a vulnerability
 
