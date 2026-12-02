@@ -2,9 +2,10 @@ name: Release
 
 # Tags vX.Y.ZrcN publish to TestPyPI; tags vX.Y.Z publish to PyPI.
 # Publishing uses Trusted Publishing (OIDC): no API tokens are stored.
-# Pre-releases build and smoke-test Linux and Windows only: hosted macOS arm64
-# runners can be unavailable for hours (2026-12-01), and a pre-release serves
-# integration on Linux. Final releases build and test every platform.
+# Releases build and smoke-test Linux and Windows. Hosted macOS arm64 runners
+# can be unavailable for hours (2026-12-01), so the macOS wheel is opt-in: a
+# final release builds it only when the repository variable RELEASE_MACOS is
+# "true"; otherwise macOS installs from the sdist.
 on:
   push:
     tags: ["v*"]
@@ -49,6 +50,7 @@ jobs:
         name: Wheel and smoke-test platforms
         env:
           PRERELEASE: ${{ steps.kind.outputs.prerelease }}
+          RELEASE_MACOS: ${{ vars.RELEASE_MACOS }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'EOF'
           import json, os
@@ -63,7 +65,7 @@ jobs:
               {"name": "windows-x86_64", "runner": "windows-latest", "target": "x64", "manylinux": ""},
           ]
           smoke = ["ubuntu-latest", "macos-15", "windows-latest"]
-          if os.environ["PRERELEASE"] == "true":
+          if os.environ["PRERELEASE"] == "true" or os.environ.get("RELEASE_MACOS") != "true":
               wheels = [w for w in wheels if not w["runner"].startswith("macos")]
               smoke = [o for o in smoke if not o.startswith("macos")]
           print("wheels=" + json.dumps(wheels))
