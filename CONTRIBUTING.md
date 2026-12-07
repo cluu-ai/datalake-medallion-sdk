@@ -57,7 +57,7 @@ Changes are judged against these goals; a change that trades one away needs a st
 
 ## Release gates
 
-Pre-release tags (`vX.Y.ZrcN`) build and smoke-test Linux and Windows wheels only, because hosted macOS runners can be unavailable for hours; final tags build and test every platform, macOS included.
+Release tags build and smoke-test Linux and Windows wheels. Hosted macOS runners can be unavailable for hours, so the macOS arm64 wheel is built and tested only for a final tag when the repository variable `RELEASE_MACOS` is `true`; without it, macOS installs from the source distribution.
 
 Each release (and each pull request that touches the paths involved) must show:
 

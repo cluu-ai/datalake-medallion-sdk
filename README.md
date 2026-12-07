@@ -42,7 +42,7 @@ pip install "datalake-medallion-sdk[read,write]"      # + LakeReader and LakeWri
 | `[otel]` | opentelemetry-api | spans and metrics of the SDK's own operations |
 | `[pyarrow]`, `[polars]` | that library | building Arrow input yourself, `ingest_file` |
 
-Wheels are `abi3` (one wheel per platform for CPython 3.12+) for Linux (glibc and musl, x86_64 and aarch64), macOS on Apple silicon and Windows x86_64. Other platforms build from the source distribution and need a Rust toolchain.
+Wheels are `abi3` (one wheel per platform for CPython 3.12+) for Linux (glibc and musl, x86_64 and aarch64) and Windows x86_64; a release may also include macOS on Apple silicon (0.5.0 does not). Other platforms, and macOS without its wheel, build from the source distribution and need a Rust toolchain.
 
 ## Quickstart
 
@@ -704,7 +704,7 @@ The core is usable from Rust (`BronzePipeline`, `ContractRegistry`, `TenantProfi
 
 ```toml
 [dependencies]
-datalake-medallion-sdk = { git = "https://github.com/cluu-ai/datalake-medallion-sdk", tag = "v0.4.1", default-features = false, features = ["aws-kms"] }
+datalake-medallion-sdk = { git = "https://github.com/cluu-ai/datalake-medallion-sdk", tag = "v0.5.0", default-features = false, features = ["aws-kms"] }
 ```
 
 The library is imported as `_core` (`use _core::pipeline::BronzePipeline;`). `default-features = false` builds without Python, for example for an AWS Lambda; the `aws-kms` feature adds the KMS data key provider. The Rust API may change before 1.0.

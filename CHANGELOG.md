@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+OpenTelemetry traces next to logs. This release includes everything in 0.5.0rc2 below, verified installed from the package index and running in the cluu-datalake development environment, where the observability Lambda ingests CloudWatch lines and OTLP spans into Bronze with it.
+
+### Changed
+
+- Release wheels are built for Linux and Windows. The macOS arm64 wheel is built only when the repository enables it (`RELEASE_MACOS`), because hosted macOS runners can be unavailable for hours. 0.5.0 has no macOS wheel: macOS installs from the source distribution.
+
 ## [0.5.0rc2] - 2026-12-01
 
 OpenTelemetry traces: spans are flattened, checked and written per tenant like logs, from the same sources, and structured logs from CloudWatch keep their tenant and trace context. Logs are as fast as in 0.4.1.
