@@ -546,8 +546,11 @@ def test_duckdb_credential_chain_renews_expired_credentials(
 ) -> None:
     # Role credentials are temporary: the secret must take new ones when they
     # expire, not keep those resolved when the reader was built.
-    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
-        monkeypatch.delenv(name, raising=False)
+    # No keys passed to the reader: the chain finds these (DuckDB refuses a
+    # chain that resolves to nothing, as on a CI runner without credentials).
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "test")
     reader = LakeReader(engine="duckdb", aws_region="us-east-1")
     try:
         secret = _duckdb_secret(reader)
