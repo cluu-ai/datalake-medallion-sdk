@@ -6,9 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
+The DuckDB engine keeps reading when the temporary credentials of an instance or task role expire, and the Rust dependencies flagged by the advisory audit are updated.
+
 ### Fixed
 
 - DuckDB engine: without explicit keys the S3 secret uses the credential chain with `REFRESH auto`, so a reader that lives longer than the temporary credentials of an instance or task role keeps reading after they expire. Before, the secret kept the credentials resolved when the reader was built.
+
+### Security
+
+- Rust dependencies updated for the advisory audit: `serde_json` 1.0.157 (RUSTSEC advisories on `RawValue` validation, stack depth and map keys), and `serde`, `serde_core`, `serde_derive` 1.0.230 and `pin-project-lite` 0.2.19, whose previous versions were yanked.
 
 ## [0.5.0] - 2026-12-02
 
