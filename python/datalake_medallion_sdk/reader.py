@@ -647,7 +647,10 @@ class _DuckDbEngine:
             if s3.session_token:
                 secret += [f"SESSION_TOKEN {_sql_literal(s3.session_token)}"]
         else:
-            secret += ["PROVIDER credential_chain"]
+            # Credentials of the process (environment, profile, instance or
+            # task role). Role credentials are temporary: REFRESH auto takes
+            # new ones when they expire, so a long-lived reader keeps working.
+            secret += ["PROVIDER credential_chain", "REFRESH auto"]
         if s3.region:
             secret += [f"REGION {_sql_literal(s3.region)}"]
         if s3.endpoint_host:

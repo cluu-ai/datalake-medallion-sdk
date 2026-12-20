@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- DuckDB engine: without explicit keys the S3 secret uses the credential chain with `REFRESH auto`, so a reader that lives longer than the temporary credentials of an instance or task role keeps reading after they expire. Before, the secret kept the credentials resolved when the reader was built.
+
 ## [0.5.0] - 2026-12-02
 
 OpenTelemetry traces next to logs. This release includes everything in 0.5.0rc2 below, verified installed from the package index and running in the cluu-datalake development environment, where the observability Lambda ingests CloudWatch lines and OTLP spans into Bronze with it.

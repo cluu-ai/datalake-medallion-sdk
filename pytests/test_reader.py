@@ -530,3 +530,41 @@ def test_iceberg_scans_are_planned_by_the_polars_plugin(
         got = reader.read(profile, TableRef.iceberg("gold", "planned", location=location))
     assert got.num_rows == 3
     reader.close()
+
+
+def _duckdb_secret(reader: LakeReader) -> str:
+    con = reader._engine._con  # type: ignore[union-attr]
+    row = con.execute(
+        "SELECT secret_string FROM duckdb_secrets() WHERE name = 'datalake_reader'"
+    ).fetchone()
+    assert row is not None
+    return str(row[0])
+
+
+def test_duckdb_credential_chain_renews_expired_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Role credentials are temporary: the secret must take new ones when they
+    # expire, not keep those resolved when the reader was built.
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    reader = LakeReader(engine="duckdb", aws_region="us-east-1")
+    try:
+        secret = _duckdb_secret(reader)
+        assert "'refresh': auto" in secret
+    finally:
+        reader.close()
+
+
+def test_duckdb_explicit_keys_are_kept_as_given(s3_endpoint: str) -> None:
+    reader = LakeReader(
+        engine="duckdb",
+        aws_region="us-east-1",
+        aws_endpoint_url=s3_endpoint,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    try:
+        assert "refresh" not in _duckdb_secret(reader)
+    finally:
+        reader.close()
