@@ -532,42 +532,66 @@ def test_iceberg_scans_are_planned_by_the_polars_plugin(
     reader.close()
 
 
-def _duckdb_secret(reader: LakeReader) -> str:
-    con = reader._engine._con  # type: ignore[union-attr]
-    row = con.execute(
-        "SELECT secret_string FROM duckdb_secrets() WHERE name = 'datalake_reader'"
-    ).fetchone()
-    assert row is not None
-    return str(row[0])
+class _RecordingConnection:
+    """A DuckDB connection that keeps the SQL it runs (DuckDB redacts secrets)."""
+
+    def __init__(self, con: Any) -> None:
+        self._con = con
+        self.sql: list[str] = []
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        self.sql.append(sql)
+        return self._con.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._con, name)
+
+
+def _reader_secret_sql(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> str:
+    import duckdb
+
+    connect = duckdb.connect
+    recorded: list[_RecordingConnection] = []
+
+    def recording_connect(*args: Any, **kw: Any) -> _RecordingConnection:
+        con = _RecordingConnection(connect(*args, **kw))
+        recorded.append(con)
+        return con
+
+    monkeypatch.setattr(duckdb, "connect", recording_connect)
+    reader = LakeReader(engine="duckdb", aws_region="us-east-1", **kwargs)
+    try:
+        return next(
+            sql
+            for con in recorded
+            for sql in con.sql
+            if sql.startswith("CREATE OR REPLACE SECRET datalake_reader")
+        )
+    finally:
+        reader.close()
 
 
 def test_duckdb_credential_chain_renews_expired_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Role credentials are temporary: the secret must take new ones when they
-    # expire, not keep those resolved when the reader was built.
-    # No keys passed to the reader: the chain finds these (DuckDB refuses a
-    # chain that resolves to nothing, as on a CI runner without credentials).
+    # expire, not keep those resolved when the reader was built. No keys are
+    # passed to the reader; the chain finds these (DuckDB refuses a chain that
+    # resolves to nothing, as on a CI runner without credentials).
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "test")
-    reader = LakeReader(engine="duckdb", aws_region="us-east-1")
-    try:
-        secret = _duckdb_secret(reader)
-        assert "'refresh': auto" in secret
-    finally:
-        reader.close()
+    sql = _reader_secret_sql(monkeypatch)
+    assert "PROVIDER credential_chain" in sql and "REFRESH auto" in sql
 
 
-def test_duckdb_explicit_keys_are_kept_as_given(s3_endpoint: str) -> None:
-    reader = LakeReader(
-        engine="duckdb",
-        aws_region="us-east-1",
+def test_duckdb_explicit_keys_are_kept_as_given(
+    monkeypatch: pytest.MonkeyPatch, s3_endpoint: str
+) -> None:
+    sql = _reader_secret_sql(
+        monkeypatch,
         aws_endpoint_url=s3_endpoint,
         aws_access_key_id="test",
         aws_secret_access_key="test",
     )
-    try:
-        assert "refresh" not in _duckdb_secret(reader)
-    finally:
-        reader.close()
+    assert "credential_chain" not in sql and "REFRESH" not in sql
