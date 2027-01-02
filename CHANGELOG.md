@@ -17,7 +17,8 @@ The orphan sweep of `LakeMaintenance` finishes on S3 tables with many small comm
 ### Changed
 
 - `remove_orphan_files` reads the manifest lists of the snapshots in parallel.
-- The `write` extra installs `boto3`.
+- The sweep lists and deletes through the native S3 client, so those requests offer the hybrid post-quantum key exchange (`X25519MLKEM768`) like ingestion does, whatever OpenSSL the host process has. Rust: `storage::S3Sweep`.
+- Rust dependencies updated to their latest compatible versions, among them `rustls` 0.23.49.
 
 ## [0.5.1] - 2026-12-21
 

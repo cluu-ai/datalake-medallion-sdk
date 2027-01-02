@@ -174,7 +174,7 @@ pub mod exceptions {
         datalake_medallion_sdk,
         RecordRejectedError,
         DatalakeError,
-        "A record failed validation while the client runs with on_invalid='raise'."
+        "A record failed validation while the client runs with `on_invalid='raise'`."
     );
     create_exception!(
         datalake_medallion_sdk,

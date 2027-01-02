@@ -3,6 +3,7 @@
 pub mod memory;
 pub mod parquet;
 pub mod s3;
+pub mod s3_sweep;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -16,6 +17,7 @@ pub use memory::InMemoryStorage;
 pub const JSON_CONTENT_TYPE: &str = "application/json";
 pub use parquet::ParquetEncoder;
 pub use s3::{S3Options, S3Storage, StaticCredentials};
+pub use s3_sweep::{ListedObject, S3Sweep};
 
 /// Media type of Bronze data objects.
 pub const PARQUET_CONTENT_TYPE: &str = "application/vnd.apache.parquet";

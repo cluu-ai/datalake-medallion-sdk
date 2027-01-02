@@ -20,6 +20,7 @@ __all__ = [
     "PiiProtection",
     "ProtectionError",
     "RecordRejectedError",
+    "S3Sweep",
     "SchemaViolationError",
     "SemanticViolationError",
     "StorageError",
@@ -472,6 +473,30 @@ def flatten_otlp_spans(
     max_decompressed_bytes: int = 67108864,
 ) -> list[tuple[str | None, Any]]:
     """Flatten an OTLP traces request into ``(tenant, pyarrow.RecordBatch)`` pairs."""
+
+@final
+class S3Sweep:
+    """Blocking S3 listing and deletion for ``LakeMaintenance`` (internal)."""
+
+    def __new__(
+        cls,
+        *,
+        region: str | None = None,
+        endpoint_url: str | None = None,
+        force_path_style: bool | None = None,
+        profile: str | None = None,
+        access_key_id: str | None = None,
+        secret_access_key: str | None = None,
+        session_token: str | None = None,
+    ) -> S3Sweep: ...
+    def list_before(
+        self, bucket: str, directory: str, before: float
+    ) -> list[tuple[str, int, bool]]:
+        """``(key, size, is_directory_marker)`` of the objects below ``directory``
+        last modified before ``before`` (seconds since the epoch)."""
+
+    def delete(self, bucket: str, keys: list[str]) -> None:
+        """Delete ``keys``, 1,000 per request; ``StorageError`` if any is left."""
 
 def validate_tenant_id(tenant_id: str) -> str:
     """The tenant id if it is valid; ``TenantViolationError`` naming the rule otherwise."""

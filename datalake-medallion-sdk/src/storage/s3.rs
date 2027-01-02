@@ -9,6 +9,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
+use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region};
 use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::primitives::ByteStream;
@@ -73,31 +74,48 @@ impl S3Storage {
 
     /// Builds a client from `options`.
     pub async fn connect(options: S3Options) -> Self {
-        let mut loader = aws_config::defaults(BehaviorVersion::latest());
-        if let Some(region) = &options.region {
-            loader = loader.region(Region::new(region.clone()));
-        }
-        if let Some(c) = &options.credentials {
-            loader = loader.credentials_provider(Credentials::new(
-                c.access_key_id.clone(),
-                c.secret_access_key.clone(),
-                c.session_token.clone(),
-                None,
-                "datalake-medallion-sdk-static",
-            ));
-        }
-        if let Some(endpoint) = &options.endpoint_url {
-            loader = loader.endpoint_url(endpoint.clone());
-        }
-        let shared = loader.load().await;
-        let path_style = options
-            .force_path_style
-            .unwrap_or(options.endpoint_url.is_some());
-        let config = aws_sdk_s3::config::Builder::from(&shared)
-            .force_path_style(path_style)
-            .build();
-        Self::new(Client::from_conf(config))
+        Self::new(build_client(options, None, None).await)
     }
+}
+
+/// A client from `options`, with the credentials and region of `profile` and
+/// another retry policy when given.
+pub(super) async fn build_client(
+    options: S3Options,
+    profile: Option<String>,
+    retry: Option<RetryConfig>,
+) -> Client {
+    let path_style = options
+        .force_path_style
+        .unwrap_or(options.endpoint_url.is_some());
+    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+    if let Some(profile) = profile {
+        loader = loader.profile_name(profile);
+    }
+    if let Some(retry) = retry {
+        loader = loader.retry_config(retry);
+    }
+    if let Some(region) = options.region {
+        loader = loader.region(Region::new(region));
+    }
+    if let Some(c) = options.credentials {
+        loader = loader.credentials_provider(Credentials::new(
+            c.access_key_id,
+            c.secret_access_key,
+            c.session_token,
+            None,
+            "datalake-medallion-sdk-static",
+        ));
+    }
+    if let Some(endpoint) = options.endpoint_url {
+        loader = loader.endpoint_url(endpoint);
+    }
+    let shared = loader.load().await;
+    Client::from_conf(
+        aws_sdk_s3::config::Builder::from(&shared)
+            .force_path_style(path_style)
+            .build(),
+    )
 }
 
 #[async_trait]

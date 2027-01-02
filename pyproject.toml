@@ -49,10 +49,8 @@ duckdb = ["pyarrow>=14", "duckdb>=1.2"]
 otel = ["opentelemetry-api>=1.20"]
 # LakeWriter / LakeMaintenance: Silver and Gold Iceberg writes. PyIceberg 0.12
 # brings commit retries with conflict validation; compaction uses its data
-# file writer, so the minor version is pinned and tested. boto3 deletes the
-# orphan files of S3 tables in batches.
+# file writer, so the minor version is pinned and tested.
 write = [
-    "boto3>=1.34",
     "pyarrow>=14",
     "pyiceberg[pyiceberg-core]>=0.12,<0.13",
     "tzdata>=2025.1; sys_platform == 'win32'",
@@ -106,8 +104,8 @@ python_version = "3.12"
 files = ["python/datalake_medallion_sdk"]
 
 [[tool.mypy.overrides]]
-# pyarrow, boto3 and botocore ship no type information.
-module = ["pyarrow", "pyarrow.*", "boto3", "botocore.*"]
+# pyarrow ships no type information.
+module = ["pyarrow", "pyarrow.*"]
 ignore_missing_imports = true
 
 [tool.ruff]

@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._core import ConfigurationError, TenantProfile, TenantRegistry, TenantViolationError
-from ._s3 import S3_SCHEMES, client_for, delete_keys, list_directory
+from ._s3 import S3_SCHEMES, sweep_for
 from ._telemetry import traced
 from .reader import TENANT_COLUMN, Predicate, TableRef, _predicates
 from .tenancy import TenantResolver
@@ -935,12 +935,12 @@ class LakeMaintenance:
         a commit in progress are never touched; keep it well above the
         longest write. The table's location must not hold other tables.
 
-        In S3 files are deleted 1,000 per request (``DeleteObjects``, through
-        boto3 with the endpoint and credentials of the table's FileIO), and
-        so are the empty directory markers that PyArrow leaves each time it
-        deletes a file. Without boto3, or when the FileIO assumes a role,
-        signs remotely, is anonymous or uses a proxy, files are deleted one
-        by one through the FileIO.
+        In S3 files are listed and deleted by the native client, with the
+        endpoint and credentials of the table's FileIO: 1,000 per request
+        (``DeleteObjects``), together with the empty directory markers that
+        PyArrow leaves each time it deletes a file. When the FileIO assumes a
+        role, signs remotely, is anonymous or uses a proxy, files are deleted
+        one by one through the FileIO.
         """
         from concurrent.futures import ThreadPoolExecutor
 
@@ -977,21 +977,22 @@ class LakeMaintenance:
         known = {key(r) for r in referenced}
         scheme, netloc, root = io.parse_location(meta.location, io.properties)
         cutoff = time.time() - older_than_hours * 3600
-        client = client_for(io.properties) if scheme in S3_SCHEMES else None
-        if client is not None:
-            directory = root.removeprefix(f"{netloc}/")
-            old = [o for o in list_directory(client, netloc, directory) if o.modified < cutoff]
-            markers = [o for o in old if o.is_directory_marker]
+        sweep = sweep_for(io.properties) if scheme in S3_SCHEMES else None
+        if sweep is not None:
+            old = sweep.list_before(netloc, root.removeprefix(f"{netloc}/"), cutoff)
+            markers = [path for path, _, marker in old if marker]
             stray = [
-                o for o in old if not o.is_directory_marker and f"{netloc}/{o.key}" not in known
+                (path, size)
+                for path, size, marker in old
+                if not marker and f"{netloc}/{path}" not in known
             ]
             if not dry_run:
-                delete_keys(client, netloc, [o.key for o in (*stray, *markers)])
+                sweep.delete(netloc, [*(path for path, _ in stray), *markers])
             return OrphanResult(
                 identifier,
                 len(stray),
-                sum(o.size for o in stray),
-                [f"{scheme}://{netloc}/{o.key}" for o in stray[:1000]],
+                sum(size for _, size in stray),
+                [f"{scheme}://{netloc}/{path}" for path, _ in stray[:1000]],
                 len(markers),
             )
         fs = io.fs_by_scheme(scheme, netloc)

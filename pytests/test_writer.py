@@ -427,10 +427,17 @@ def test_orphan_files_are_removed_and_referenced_files_kept(
 
 def _put(catalog: Any, *names: str) -> tuple[Any, str]:
     """Empty-bodied objects ``names`` (``x`` for files) under the table's location."""
-    from datalake_medallion_sdk._s3 import client_for
+    import boto3
 
     table = catalog.load_table("silver.items")
-    client = client_for(table.io.properties)
+    properties = table.io.properties
+    client = boto3.client(
+        "s3",
+        endpoint_url=properties["s3.endpoint"],
+        region_name=properties["s3.region"],
+        aws_access_key_id=properties["s3.access-key-id"],
+        aws_secret_access_key=properties["s3.secret-access-key"],
+    )
     bucket, root = table.location().removeprefix("s3://").split("/", 1)
     for name in names:
         client.put_object(Bucket=bucket, Key=root + name, Body=b"" if name.endswith("/") else b"x")
@@ -442,45 +449,24 @@ def _keys(client: Any, bucket: str) -> set[str]:
     return {o["Key"] for page in pages for o in page.get("Contents", ())}
 
 
-def test_orphans_are_deleted_in_batches_without_leaving_directory_markers(
-    writer: LakeWriter, catalog: Any, reader: LakeReader, monkeypatch: pytest.MonkeyPatch
+def test_orphans_and_directory_markers_are_deleted_and_nothing_is_written(
+    writer: LakeWriter, catalog: Any, reader: LakeReader
 ) -> None:
-    from datalake_medallion_sdk import _s3
-
     for i in range(3):
         writer.append("acme-001", SHARED, rows([i], "a"))
     strays = [f"/metadata/stray-{i}.avro" for i in range(25)]
     markers = ["/metadata/", "/data/0000/0101/tenant_id=acme-001/"]
     client, bucket = _put(catalog, *strays, *markers)
     before = _keys(client, bucket)
-    monkeypatch.setattr(_s3, "DELETE_BATCH", 10)
-    requests: list[tuple[str, int]] = []
-    build = _s3.client_for
-
-    def recording(properties: Any) -> Any:
-        c = build(properties)
-
-        def record(params: Any, model: Any, **_: Any) -> None:
-            requests.append((model.name, len(params.get("Delete", {}).get("Objects", ()))))
-
-        c.meta.events.register("before-parameter-build.s3", record)
-        return c
-
-    monkeypatch.setattr("datalake_medallion_sdk.writer.client_for", recording)
     maintenance = LakeMaintenance(writer)
     preview = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0, dry_run=True)
     assert (preview.files, preview.markers) == (25, 2)
     assert _keys(client, bucket) == before, "dry run deletes nothing"
-    requests.clear()
     done = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0)
     assert (done.files, done.markers, done.bytes) == (25, 2, 25)
-    assert [r for r in requests if r[0] != "ListObjectsV2"] == [
-        ("DeleteObjects", 10),
-        ("DeleteObjects", 10),
-        ("DeleteObjects", 7),
-    ], "three batches and not a single write"
-    gone = before - _keys(client, bucket)
-    assert len(gone) == 27 and not any(k.endswith("/") for k in _keys(client, bucket))
+    after = _keys(client, bucket)
+    assert after < before and len(before - after) == 27, "nothing new, such as a marker"
+    assert not any(k.endswith("/") for k in after)
     assert values(reader, "acme-001") == dict.fromkeys(range(3), "a")
 
 
@@ -501,43 +487,86 @@ def test_recent_directory_markers_and_files_are_kept(writer: LakeWriter, catalog
     assert (done.files, done.markers) == (0, 0)
 
 
-def test_throttled_keys_are_sent_again_and_lasting_failures_raise(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.fixture
+def delete_endpoint() -> Iterator[tuple[str, list[list[str]]]]:
+    """An S3 endpoint that answers ``DeleteObjects``: a key named ``slow`` is
+    throttled twice and ``denied`` always fails. Gives its URL and the keys of
+    each request received."""
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[list[str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            keys = re.findall(r"<Key>([^<]*)</Key>", body)
+            received.append(keys)
+            throttled = sum("slow" in sent for sent in received) < 3
+            errors = [("slow", "SlowDown")] if "slow" in keys and throttled else []
+            errors += [("denied", "AccessDenied")] if "denied" in keys else []
+            answer = "".join(
+                f"<Error><Key>{key}</Key><Code>{code}</Code></Error>" for key, code in errors
+            )
+            data = (
+                '<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"{answer}</DeleteResult>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", received
+    server.shutdown()
+    server.server_close()
+
+
+def test_keys_are_deleted_by_the_thousand_and_throttled_ones_sent_again(
+    delete_endpoint: tuple[str, list[list[str]]],
 ) -> None:
-    from datalake_medallion_sdk import _s3
+    from datalake_medallion_sdk import StorageError
+    from datalake_medallion_sdk._s3 import sweep_for
 
-    monkeypatch.setattr(_s3, "DELETE_BATCH", 2)
-    monkeypatch.setattr(_s3.time, "sleep", lambda _: None)
-    sent: list[list[str]] = []
-
-    class Client:
-        def delete_objects(self, *, Bucket: str, Delete: Any) -> Any:  # noqa: N803
-            keys = [o["Key"] for o in Delete["Objects"]]
-            sent.append(keys)
-            errors = []
-            if "slow" in keys and len(sent) < 3:
-                errors.append({"Key": "slow", "Code": "SlowDown"})
-            if "denied" in keys:
-                errors.append({"Key": "denied", "Code": "AccessDenied"})
-            return {"Errors": errors}
-
-    _s3.delete_keys(Client(), "b", ["a", "slow"])
-    assert sent == [["a", "slow"], ["slow"], ["slow"]]
-    sent.clear()
-    with pytest.raises(OSError, match=r"1 objects of b were not deleted \(first: denied"):
-        _s3.delete_keys(Client(), "b", ["denied", "x", "y"])
-    assert sent == [["denied", "x"], ["y"]], "the other batches are still deleted"
+    url, received = delete_endpoint
+    sweep = sweep_for(
+        {
+            "s3.endpoint": url,
+            "s3.region": "us-east-1",
+            "s3.access-key-id": "test",
+            "s3.secret-access-key": "test",
+        }
+    )
+    assert sweep is not None
+    sweep.delete("b", [f"k{i}" for i in range(2_500)])
+    assert [len(keys) for keys in received] == [1_000, 1_000, 500]
+    received.clear()
+    sweep.delete("b", ["a", "slow"])
+    assert received == [["a", "slow"], ["slow"], ["slow"]]
+    received.clear()
+    with pytest.raises(StorageError, match=r"1 objects of b were not deleted \(first: denied"):
+        sweep.delete("b", ["denied", *(f"k{i}" for i in range(1_000))])
+    assert [len(keys) for keys in received] == [1_000, 1], "the other batches are still deleted"
 
 
-def test_orphans_go_through_the_file_io_when_boto3_cannot_stand_in(
+def test_orphans_go_through_the_file_io_when_the_native_client_cannot_stand_in(
     writer: LakeWriter, catalog: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datalake_medallion_sdk import _s3
 
-    assert _s3.client_for({"s3.role-arn": "arn:aws:iam::123456789012:role/x"}) is None
+    assert _s3.sweep_for({"s3.role-arn": "arn:aws:iam::123456789012:role/x"}) is None
     writer.append("acme-001", SHARED, rows([1], "a"))
     client, bucket = _put(catalog, "/data/stray.parquet")
-    monkeypatch.setattr("datalake_medallion_sdk.writer.client_for", lambda _: None)
+    monkeypatch.setattr("datalake_medallion_sdk.writer.sweep_for", lambda _: None)
     done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED, older_than_hours=0)
     assert done.files == 1 and not any(k.endswith("stray.parquet") for k in _keys(client, bucket))
 
