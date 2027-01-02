@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2027-01-02
+
+The orphan sweep of `LakeMaintenance` finishes on S3 tables with many small commits.
+
+### Fixed
+
+- `LakeMaintenance.remove_orphan_files` no longer fails with `SLOW_DOWN` on S3 tables with many orphans. Files are deleted with `DeleteObjects`, 1,000 per request, instead of one by one through PyArrow, which writes an empty directory marker after each deletion: hundreds of concurrent writes to the same `metadata/` key. The sweep now also removes the markers left by earlier runs (`OrphanResult.markers`); with Iceberg's object storage layout there was one per deleted data file. What is an orphan does not change: only files older than the safety window that no snapshot or metadata file references.
+
+### Changed
+
+- `remove_orphan_files` reads the manifest lists of the snapshots in parallel.
+- The `write` extra installs `boto3`.
+
 ## [0.5.1] - 2026-12-21
 
 The DuckDB engine keeps reading when the temporary credentials of an instance or task role expire, and the Rust dependencies flagged by the advisory audit are updated.

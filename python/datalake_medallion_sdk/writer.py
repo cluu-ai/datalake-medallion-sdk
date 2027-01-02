@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._core import ConfigurationError, TenantProfile, TenantRegistry, TenantViolationError
+from ._s3 import S3_SCHEMES, client_for, delete_keys, list_directory
 from ._telemetry import traced
 from .reader import TENANT_COLUMN, Predicate, TableRef, _predicates
 from .tenancy import TenantResolver
@@ -99,6 +100,8 @@ class OrphanResult:
     bytes: int
     paths: list[str]
     """Their locations (the first 1,000)."""
+    markers: int = 0
+    """Empty S3 directory markers found (and removed unless ``dry_run``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -931,6 +934,13 @@ class LakeMaintenance:
         Only files older than ``older_than_hours`` are considered, so files of
         a commit in progress are never touched; keep it well above the
         longest write. The table's location must not hold other tables.
+
+        In S3 files are deleted 1,000 per request (``DeleteObjects``, through
+        boto3 with the endpoint and credentials of the table's FileIO), and
+        so are the empty directory markers that PyArrow leaves each time it
+        deletes a file. Without boto3, or when the FileIO assumes a role,
+        signs remotely, is anonymous or uses a proxy, files are deleted one
+        by one through the FileIO.
         """
         from concurrent.futures import ThreadPoolExecutor
 
@@ -945,11 +955,8 @@ class LakeMaintenance:
         referenced.update(entry.metadata_file for entry in meta.metadata_log)
         referenced.update(stat.statistics_path for stat in meta.statistics)
         manifests: dict[str, Any] = {}
-        for snapshot in iceberg.snapshots():
-            referenced.add(snapshot.manifest_list)
-            for manifest in snapshot.manifests(io):
-                manifests[manifest.manifest_path] = manifest
-        referenced.update(manifests)
+        snapshots = list(iceberg.snapshots())
+        referenced.update(snapshot.manifest_list for snapshot in snapshots)
 
         def files_of(manifest: Any) -> list[str]:
             return [
@@ -958,6 +965,9 @@ class LakeMaintenance:
             ]
 
         with ThreadPoolExecutor(16) as pool:
+            for listed in pool.map(lambda snapshot: snapshot.manifests(io), snapshots):
+                manifests.update((manifest.manifest_path, manifest) for manifest in listed)
+            referenced.update(manifests)
             for paths in pool.map(files_of, manifests.values()):
                 referenced.update(paths)
 
@@ -966,8 +976,26 @@ class LakeMaintenance:
 
         known = {key(r) for r in referenced}
         scheme, netloc, root = io.parse_location(meta.location, io.properties)
+        cutoff = time.time() - older_than_hours * 3600
+        client = client_for(io.properties) if scheme in S3_SCHEMES else None
+        if client is not None:
+            directory = root.removeprefix(f"{netloc}/")
+            old = [o for o in list_directory(client, netloc, directory) if o.modified < cutoff]
+            markers = [o for o in old if o.is_directory_marker]
+            stray = [
+                o for o in old if not o.is_directory_marker and f"{netloc}/{o.key}" not in known
+            ]
+            if not dry_run:
+                delete_keys(client, netloc, [o.key for o in (*stray, *markers)])
+            return OrphanResult(
+                identifier,
+                len(stray),
+                sum(o.size for o in stray),
+                [f"{scheme}://{netloc}/{o.key}" for o in stray[:1000]],
+                len(markers),
+            )
         fs = io.fs_by_scheme(scheme, netloc)
-        cutoff_ns = int((time.time() - older_than_hours * 3600) * 1e9)
+        cutoff_ns = int(cutoff * 1e9)
         orphans = [
             info
             for info in fs.get_file_info(

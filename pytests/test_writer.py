@@ -425,6 +425,143 @@ def test_orphan_files_are_removed_and_referenced_files_kept(
     assert recent.files == 0, "files newer than the safety window are never candidates"
 
 
+def _put(catalog: Any, *names: str) -> tuple[Any, str]:
+    """Empty-bodied objects ``names`` (``x`` for files) under the table's location."""
+    from datalake_medallion_sdk._s3 import client_for
+
+    table = catalog.load_table("silver.items")
+    client = client_for(table.io.properties)
+    bucket, root = table.location().removeprefix("s3://").split("/", 1)
+    for name in names:
+        client.put_object(Bucket=bucket, Key=root + name, Body=b"" if name.endswith("/") else b"x")
+    return client, bucket
+
+
+def _keys(client: Any, bucket: str) -> set[str]:
+    pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket)
+    return {o["Key"] for page in pages for o in page.get("Contents", ())}
+
+
+def test_orphans_are_deleted_in_batches_without_leaving_directory_markers(
+    writer: LakeWriter, catalog: Any, reader: LakeReader, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datalake_medallion_sdk import _s3
+
+    for i in range(3):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+    strays = [f"/metadata/stray-{i}.avro" for i in range(25)]
+    markers = ["/metadata/", "/data/0000/0101/tenant_id=acme-001/"]
+    client, bucket = _put(catalog, *strays, *markers)
+    before = _keys(client, bucket)
+    monkeypatch.setattr(_s3, "DELETE_BATCH", 10)
+    requests: list[tuple[str, int]] = []
+    build = _s3.client_for
+
+    def recording(properties: Any) -> Any:
+        c = build(properties)
+
+        def record(params: Any, model: Any, **_: Any) -> None:
+            requests.append((model.name, len(params.get("Delete", {}).get("Objects", ()))))
+
+        c.meta.events.register("before-parameter-build.s3", record)
+        return c
+
+    monkeypatch.setattr("datalake_medallion_sdk.writer.client_for", recording)
+    maintenance = LakeMaintenance(writer)
+    preview = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0, dry_run=True)
+    assert (preview.files, preview.markers) == (25, 2)
+    assert _keys(client, bucket) == before, "dry run deletes nothing"
+    requests.clear()
+    done = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert (done.files, done.markers, done.bytes) == (25, 2, 25)
+    assert [r for r in requests if r[0] != "ListObjectsV2"] == [
+        ("DeleteObjects", 10),
+        ("DeleteObjects", 10),
+        ("DeleteObjects", 7),
+    ], "three batches and not a single write"
+    gone = before - _keys(client, bucket)
+    assert len(gone) == 27 and not any(k.endswith("/") for k in _keys(client, bucket))
+    assert values(reader, "acme-001") == dict.fromkeys(range(3), "a")
+
+
+def test_the_orphan_sweep_never_reaches_a_table_whose_name_starts_the_same(
+    writer: LakeWriter, catalog: Any
+) -> None:
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    client, bucket = _put(catalog, "_quarantine/data/live.parquet", "/data/stray.parquet")
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert done.files == 1
+    assert any(k.endswith("_quarantine/data/live.parquet") for k in _keys(client, bucket))
+
+
+def test_recent_directory_markers_and_files_are_kept(writer: LakeWriter, catalog: Any) -> None:
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    _put(catalog, "/metadata/", "/data/being-written.parquet")
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED)
+    assert (done.files, done.markers) == (0, 0)
+
+
+def test_throttled_keys_are_sent_again_and_lasting_failures_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datalake_medallion_sdk import _s3
+
+    monkeypatch.setattr(_s3, "DELETE_BATCH", 2)
+    monkeypatch.setattr(_s3.time, "sleep", lambda _: None)
+    sent: list[list[str]] = []
+
+    class Client:
+        def delete_objects(self, *, Bucket: str, Delete: Any) -> Any:  # noqa: N803
+            keys = [o["Key"] for o in Delete["Objects"]]
+            sent.append(keys)
+            errors = []
+            if "slow" in keys and len(sent) < 3:
+                errors.append({"Key": "slow", "Code": "SlowDown"})
+            if "denied" in keys:
+                errors.append({"Key": "denied", "Code": "AccessDenied"})
+            return {"Errors": errors}
+
+    _s3.delete_keys(Client(), "b", ["a", "slow"])
+    assert sent == [["a", "slow"], ["slow"], ["slow"]]
+    sent.clear()
+    with pytest.raises(OSError, match=r"1 objects of b were not deleted \(first: denied"):
+        _s3.delete_keys(Client(), "b", ["denied", "x", "y"])
+    assert sent == [["denied", "x"], ["y"]], "the other batches are still deleted"
+
+
+def test_orphans_go_through_the_file_io_when_boto3_cannot_stand_in(
+    writer: LakeWriter, catalog: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datalake_medallion_sdk import _s3
+
+    assert _s3.client_for({"s3.role-arn": "arn:aws:iam::123456789012:role/x"}) is None
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    client, bucket = _put(catalog, "/data/stray.parquet")
+    monkeypatch.setattr("datalake_medallion_sdk.writer.client_for", lambda _: None)
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert done.files == 1 and not any(k.endswith("stray.parquet") for k in _keys(client, bucket))
+
+
+def test_manifest_merging_keeps_one_manifest_per_table_not_per_commit(
+    writer: LakeWriter, catalog: Any, reader: LakeReader
+) -> None:
+    """The table property a scheduled job sets on tables with frequent small
+    commits: PyIceberg merges on append, and on the append of a replace."""
+    for i in range(6):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+    table = catalog.load_table("silver.items")
+    assert len(table.current_snapshot().manifests(table.io)) == 6
+    with table.transaction() as tx:
+        tx.set_properties(
+            {"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "4"}
+        )
+    for i in range(6, 12):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+        table = catalog.load_table("silver.items")
+        assert len(table.current_snapshot().manifests(table.io)) <= 4
+    assert values(reader, "acme-001") == dict.fromkeys(range(12), "a")
+
+
 def test_add_columns(writer: LakeWriter, reader: LakeReader) -> None:
     from datalake_medallion_sdk import ConfigurationError
 
