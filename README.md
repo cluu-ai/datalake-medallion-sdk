@@ -42,7 +42,7 @@ pip install "datalake-medallion-sdk[read,write]"      # + LakeReader and LakeWri
 | `[otel]` | opentelemetry-api | spans and metrics of the SDK's own operations |
 | `[pyarrow]`, `[polars]` | that library | building Arrow input yourself, `ingest_file` |
 
-Wheels are `abi3` (one wheel per platform for CPython 3.12+) for Linux (glibc and musl, x86_64 and aarch64) and Windows x86_64; a release may also include macOS on Apple silicon (0.5.0 and 0.5.1 do not). Other platforms, and macOS without its wheel, build from the source distribution and need a Rust toolchain.
+Wheels are `abi3` (one wheel per platform for CPython 3.12+) for Linux (glibc and musl, x86_64 and aarch64) and Windows x86_64; a release may also include macOS on Apple silicon (0.5.0 to 0.5.2 do not). Other platforms, and macOS without its wheel, build from the source distribution and need a Rust toolchain.
 
 ## Quickstart
 
@@ -595,7 +595,7 @@ maintenance.remove_orphan_files("acme-001", logins, older_than_hours=72)
 
 - `compact` rewrites the tenant's small files in groups of about twice `target_file_mb`, most fragmented partitions first, reading files in parallel. It stops after `max_seconds` (default 600) and reports what is left in `remaining`, so a scheduled run fits its time limit and the next one continues. A group a writer changed meanwhile is left for the next run: writers always win and no row is lost or resurrected.
 - `expire_snapshots` removes snapshots older than the limit except the last `retain_last`; their batch ids are then forgotten by the idempotency check.
-- `remove_orphan_files` deletes files under the table's location that no snapshot or metadata references (leftovers of failed commits), only past the safety window; `dry_run=True` lists them first.
+- `remove_orphan_files` deletes files under the table's location that no snapshot or metadata references (leftovers of failed commits), only past the safety window; `dry_run=True` lists them first. On S3 it deletes 1,000 files per request and also removes the empty directory markers left by earlier versions (`OrphanResult.markers`).
 
 On AWS Lambda (10 GB) with an AWS Glue catalog and S3 in the same region:
 
@@ -704,7 +704,7 @@ The core is usable from Rust (`BronzePipeline`, `ContractRegistry`, `TenantProfi
 
 ```toml
 [dependencies]
-datalake-medallion-sdk = { git = "https://github.com/cluu-ai/datalake-medallion-sdk", tag = "v0.5.1", default-features = false, features = ["aws-kms"] }
+datalake-medallion-sdk = { git = "https://github.com/cluu-ai/datalake-medallion-sdk", tag = "v0.5.2", default-features = false, features = ["aws-kms"] }
 ```
 
 The library is imported as `_core` (`use _core::pipeline::BronzePipeline;`). `default-features = false` builds without Python, for example for an AWS Lambda; the `aws-kms` feature adds the KMS data key provider. The Rust API may change before 1.0.

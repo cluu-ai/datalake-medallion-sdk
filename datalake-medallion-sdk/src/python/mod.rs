@@ -6,6 +6,7 @@ mod client;
 mod hooks;
 mod otel;
 mod registry;
+mod storage;
 mod tenancy;
 
 use pyo3::prelude::*;
@@ -21,6 +22,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<tenancy::PyTenantProfile>()?;
     m.add_class::<tenancy::PyTenantRegistry>()?;
     m.add_class::<tenancy::PyPiiDecryptor>()?;
+    m.add_class::<storage::PyS3Sweep>()?;
     m.add_function(wrap_pyfunction!(otel::otel_logs_contract, m)?)?;
     m.add_function(wrap_pyfunction!(otel::flatten_otlp_logs, m)?)?;
     m.add_function(wrap_pyfunction!(otel::otel_spans_contract, m)?)?;

@@ -425,6 +425,172 @@ def test_orphan_files_are_removed_and_referenced_files_kept(
     assert recent.files == 0, "files newer than the safety window are never candidates"
 
 
+def _put(catalog: Any, *names: str) -> tuple[Any, str]:
+    """Empty-bodied objects ``names`` (``x`` for files) under the table's location."""
+    import boto3
+
+    table = catalog.load_table("silver.items")
+    properties = table.io.properties
+    client = boto3.client(
+        "s3",
+        endpoint_url=properties["s3.endpoint"],
+        region_name=properties["s3.region"],
+        aws_access_key_id=properties["s3.access-key-id"],
+        aws_secret_access_key=properties["s3.secret-access-key"],
+    )
+    bucket, root = table.location().removeprefix("s3://").split("/", 1)
+    for name in names:
+        client.put_object(Bucket=bucket, Key=root + name, Body=b"" if name.endswith("/") else b"x")
+    return client, bucket
+
+
+def _keys(client: Any, bucket: str) -> set[str]:
+    pages = client.get_paginator("list_objects_v2").paginate(Bucket=bucket)
+    return {o["Key"] for page in pages for o in page.get("Contents", ())}
+
+
+def test_orphans_and_directory_markers_are_deleted_and_nothing_is_written(
+    writer: LakeWriter, catalog: Any, reader: LakeReader
+) -> None:
+    for i in range(3):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+    strays = [f"/metadata/stray-{i}.avro" for i in range(25)]
+    markers = ["/metadata/", "/data/0000/0101/tenant_id=acme-001/"]
+    client, bucket = _put(catalog, *strays, *markers)
+    before = _keys(client, bucket)
+    maintenance = LakeMaintenance(writer)
+    preview = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0, dry_run=True)
+    assert (preview.files, preview.markers) == (25, 2)
+    assert _keys(client, bucket) == before, "dry run deletes nothing"
+    done = maintenance.remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert (done.files, done.markers, done.bytes) == (25, 2, 25)
+    after = _keys(client, bucket)
+    assert after < before and len(before - after) == 27, "nothing new, such as a marker"
+    assert not any(k.endswith("/") for k in after)
+    assert values(reader, "acme-001") == dict.fromkeys(range(3), "a")
+
+
+def test_the_orphan_sweep_never_reaches_a_table_whose_name_starts_the_same(
+    writer: LakeWriter, catalog: Any
+) -> None:
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    client, bucket = _put(catalog, "_quarantine/data/live.parquet", "/data/stray.parquet")
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert done.files == 1
+    assert any(k.endswith("_quarantine/data/live.parquet") for k in _keys(client, bucket))
+
+
+def test_recent_directory_markers_and_files_are_kept(writer: LakeWriter, catalog: Any) -> None:
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    _put(catalog, "/metadata/", "/data/being-written.parquet")
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED)
+    assert (done.files, done.markers) == (0, 0)
+
+
+@pytest.fixture
+def delete_endpoint() -> Iterator[tuple[str, list[list[str]]]]:
+    """An S3 endpoint that answers ``DeleteObjects``: a key named ``slow`` is
+    throttled twice and ``denied`` always fails. Gives its URL and the keys of
+    each request received."""
+    import re
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    received: list[list[str]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+            keys = re.findall(r"<Key>([^<]*)</Key>", body)
+            received.append(keys)
+            throttled = sum("slow" in sent for sent in received) < 3
+            errors = [("slow", "SlowDown")] if "slow" in keys and throttled else []
+            errors += [("denied", "AccessDenied")] if "denied" in keys else []
+            answer = "".join(
+                f"<Error><Key>{key}</Key><Code>{code}</Code></Error>" for key, code in errors
+            )
+            data = (
+                '<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"{answer}</DeleteResult>"
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}", received
+    server.shutdown()
+    server.server_close()
+
+
+def test_keys_are_deleted_by_the_thousand_and_throttled_ones_sent_again(
+    delete_endpoint: tuple[str, list[list[str]]],
+) -> None:
+    from datalake_medallion_sdk import StorageError
+    from datalake_medallion_sdk._s3 import sweep_for
+
+    url, received = delete_endpoint
+    sweep = sweep_for(
+        {
+            "s3.endpoint": url,
+            "s3.region": "us-east-1",
+            "s3.access-key-id": "test",
+            "s3.secret-access-key": "test",
+        }
+    )
+    assert sweep is not None
+    sweep.delete("b", [f"k{i}" for i in range(2_500)])
+    assert [len(keys) for keys in received] == [1_000, 1_000, 500]
+    received.clear()
+    sweep.delete("b", ["a", "slow"])
+    assert received == [["a", "slow"], ["slow"], ["slow"]]
+    received.clear()
+    with pytest.raises(StorageError, match=r"1 objects of b were not deleted \(first: denied"):
+        sweep.delete("b", ["denied", *(f"k{i}" for i in range(1_000))])
+    assert [len(keys) for keys in received] == [1_000, 1], "the other batches are still deleted"
+
+
+def test_orphans_go_through_the_file_io_when_the_native_client_cannot_stand_in(
+    writer: LakeWriter, catalog: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datalake_medallion_sdk import _s3
+
+    assert _s3.sweep_for({"s3.role-arn": "arn:aws:iam::123456789012:role/x"}) is None
+    writer.append("acme-001", SHARED, rows([1], "a"))
+    client, bucket = _put(catalog, "/data/stray.parquet")
+    monkeypatch.setattr("datalake_medallion_sdk.writer.sweep_for", lambda _: None)
+    done = LakeMaintenance(writer).remove_orphan_files("acme-001", SHARED, older_than_hours=0)
+    assert done.files == 1 and not any(k.endswith("stray.parquet") for k in _keys(client, bucket))
+
+
+def test_manifest_merging_keeps_one_manifest_per_table_not_per_commit(
+    writer: LakeWriter, catalog: Any, reader: LakeReader
+) -> None:
+    """The table property a scheduled job sets on tables with frequent small
+    commits: PyIceberg merges on append, and on the append of a replace."""
+    for i in range(6):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+    table = catalog.load_table("silver.items")
+    assert len(table.current_snapshot().manifests(table.io)) == 6
+    with table.transaction() as tx:
+        tx.set_properties(
+            {"commit.manifest-merge.enabled": "true", "commit.manifest.min-count-to-merge": "4"}
+        )
+    for i in range(6, 12):
+        writer.append("acme-001", SHARED, rows([i], "a"))
+        table = catalog.load_table("silver.items")
+        assert len(table.current_snapshot().manifests(table.io)) <= 4
+    assert values(reader, "acme-001") == dict.fromkeys(range(12), "a")
+
+
 def test_add_columns(writer: LakeWriter, reader: LakeReader) -> None:
     from datalake_medallion_sdk import ConfigurationError
 
